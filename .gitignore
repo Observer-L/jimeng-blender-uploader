@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+_stage/
+dist/
+*.zip
+jimeng_blender_uploader/runtime/ffmpeg/*/ffmpeg
