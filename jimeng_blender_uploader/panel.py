@@ -243,12 +243,30 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
                     icon="FILE_REFRESH",
                 )
 
-                chunk_split = _form_split(box, label_factor, "每段帧数", context=context)
-                chunk_split.prop(scene, "jimeng_split_chunk_frames", text="")
+                split_mode_split = _form_split(box, label_factor, "拆段方式", context=context)
+                split_mode_row = split_mode_split.row(align=True)
+                split_mode_row.prop(scene, "jimeng_split_mode", expand=True)
 
                 min_f = operators.min_frame_limit(scene)
                 max_f = operators.protocol_frame_limit(scene)
-                _hint_row(box, label_factor, "单段范围 {0}–{1} 帧（即梦单次最长 30s）".format(min_f, max_f))
+                if getattr(scene, "jimeng_split_mode", "FIXED") == "CUSTOM":
+                    cut_split = _form_split(box, label_factor, "切分帧", context=context)
+                    cut_row = cut_split.row(align=True)
+                    cut_row.prop(scene, "jimeng_split_cut_points", text="")
+                    cut_row.operator(
+                        "jimeng.detect_split_cut_points",
+                        text="甩镜识别",
+                        icon="SHADERFX",
+                    )
+                    _hint_row(box, label_factor, "逗号分隔切分帧（如 477, 1135, 1400），留空按单段")
+                else:
+                    chunk_split = _form_split(box, label_factor, "每段帧数", context=context)
+                    chunk_split.prop(scene, "jimeng_split_chunk_frames", text="")
+                    _hint_row(box, label_factor, "单段范围 {0}–{1} 帧（即梦单次最长 30s）".format(min_f, max_f))
+
+                overlap_split = _form_split(box, label_factor, "段间重叠", context=context)
+                overlap_split.prop(scene, "jimeng_split_overlap_frames", text="")
+                _hint_row(box, label_factor, "相邻两段重叠帧数（0=无重叠；建议 6–12 帧用于动态模糊拼接）")
             else:
                 frame_split = _form_split(box, label_factor, variant.text("frame_range"), context=context)
                 frame_row = frame_split.row(align=True)
@@ -340,10 +358,15 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
             seg_map = split_results.get("segments", {}) if isinstance(split_results, dict) else {}
             batch_dir = split_results.get("batch_dir", "") if isinstance(split_results, dict) else ""
             too_short = operators.split_range_too_short(scene)
+            seg_valid, seg_err = operators.validate_split_segments(
+                segments,
+                operators.protocol_frame_limit(scene),
+                operators.min_frame_limit(scene),
+            )
 
             row = _action_row(box, label_factor=label_factor)
             main_action = row.row(align=True)
-            main_action.enabled = bool(scene.jimeng_camera) and not too_short and not task_running
+            main_action.enabled = bool(scene.jimeng_camera) and not too_short and seg_valid and not task_running
             main_action.operator(
                 "jimeng.render_split_all",
                 text="拆段渲染全部（共 {0} 段）".format(len(segments)),
@@ -362,6 +385,8 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
                         seconds=dcc_config.DEFAULT_MIN_DURATION_SECONDS,
                     ),
                 )
+            elif not seg_valid and seg_err:
+                _error_row(box, seg_err)
 
             fps_val = float(max(1, int(getattr(scene, "jimeng_dcc_fps", dcc_config.DEFAULT_FPS) or dcc_config.DEFAULT_FPS)))
             seg_container = box.box()
@@ -387,7 +412,7 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
                 )
 
                 ren_btn = seg_row.row(align=True)
-                ren_btn.enabled = bool(scene.jimeng_camera) and not too_short and not task_running
+                ren_btn.enabled = bool(scene.jimeng_camera) and not too_short and seg_valid and not task_running
                 op_r = ren_btn.operator("jimeng.render_split_segment", text="", icon="RENDER_ANIMATION")
                 op_r.segment_index = idx
 

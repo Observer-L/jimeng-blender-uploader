@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import traceback
 import webbrowser
 
 import bpy
+from mathutils import Euler, Quaternion
 
 from . import dcc_config, settings, state, upload_bridge, variant, viewport_render
 
@@ -686,7 +688,22 @@ def clamp_split_chunk_frames(scene):
     return clamped
 
 
-def compute_split_segments(start_frame, end_frame, chunk_frames, max_frames, min_frames):
+def _apply_segment_overlap(segments, total_start, total_end, overlap_frames):
+    ov = max(0, int(overlap_frames))
+    if ov <= 0 or len(segments) <= 1:
+        return [(idx, s, e) for idx, (s, e) in enumerate(segments, start=1)]
+    pad_prev = ov // 2
+    pad_next = ov - pad_prev
+    count = len(segments)
+    result = []
+    for i, (s, e) in enumerate(segments):
+        ns = max(int(total_start), s - pad_next) if i > 0 else s
+        ne = min(int(total_end), e + pad_prev) if i < count - 1 else e
+        result.append((i + 1, ns, ne))
+    return result
+
+
+def compute_split_segments(start_frame, end_frame, chunk_frames, max_frames, min_frames, overlap_frames=0):
     start = int(start_frame)
     end = int(end_frame)
     if end < start:
@@ -697,31 +714,96 @@ def compute_split_segments(start_frame, end_frame, chunk_frames, max_frames, min
     if max_f >= min_f:
         eff_chunk = max(min_f, eff_chunk)
 
+    total = end - start + 1
+    if total <= max_f and total <= eff_chunk:
+        return [(1, start, end)]
+
+    ov = max(0, min(int(overlap_frames), max(0, max_f - 2)))
+    if ov > 0:
+        core_chunk = max(1, eff_chunk - ov)
+        if max_f >= min_f:
+            core_chunk = max(1, min(core_chunk, max_f - ov))
+    else:
+        core_chunk = eff_chunk
+
     segments = []
     cur = start
     while cur <= end:
-        seg_end = min(end, cur + eff_chunk - 1)
+        seg_end = min(end, cur + core_chunk - 1)
         segments.append((cur, seg_end))
         cur = seg_end + 1
 
     if len(segments) >= 2:
+        pad_prev = ov // 2
+        pad_next = ov - pad_prev
         last_s, last_e = segments[-1]
-        last_len = last_e - last_s + 1
-        if last_len < min_f:
-            need = min_f - last_len
+        last_len_with_ov = (last_e - last_s + 1) + pad_next
+        if last_len_with_ov < min_f:
+            need = min_f - last_len_with_ov
             prev_s, prev_e = segments[-2]
-            if (prev_e - prev_s + 1) - need >= min_f:
+            prev_pad = (pad_next if len(segments) >= 3 else 0) + pad_prev
+            if (prev_e - prev_s + 1) + prev_pad - need >= min_f:
                 segments[-2] = (prev_s, prev_e - need)
                 segments[-1] = (last_s - need, last_e)
 
-    return [(idx, s, e) for idx, (s, e) in enumerate(segments, start=1)]
+    return _apply_segment_overlap(segments, start, end, ov)
+
+
+def parse_split_cut_points(text, start_frame, end_frame):
+    raw = str(text or "").replace("，", ",").replace("；", ",").replace(";", ",")
+    cuts = []
+    s_f = int(start_frame)
+    e_f = int(end_frame)
+    for token in raw.replace(",", " ").split():
+        try:
+            val = int(token)
+        except ValueError:
+            continue
+        if s_f < val < e_f:
+            cuts.append(val)
+    return sorted(set(cuts))
+
+
+def compute_custom_split_segments(start_frame, end_frame, cut_points_text, overlap_frames=0):
+    start = int(start_frame)
+    end = int(end_frame)
+    if end < start:
+        end = start
+    cuts = parse_split_cut_points(cut_points_text, start, end)
+    segments = []
+    cur = start
+    for c in cuts:
+        segments.append((cur, c))
+        cur = c + 1
+    segments.append((cur, end))
+    return _apply_segment_overlap(segments, start, end, overlap_frames)
+
+
+def validate_split_segments(segments, max_frames, min_frames):
+    max_f = max(1, int(max_frames))
+    min_f = max(1, int(min_frames))
+    for idx, s, e in segments:
+        cnt = int(e) - int(s) + 1
+        if cnt < min_f:
+            return False, "第 {0} 段仅 {1} 帧，少于最小 {2} 帧".format(idx, cnt, min_f)
+        if cnt > max_f:
+            return False, "第 {0} 段共 {1} 帧，超过上限 {2} 帧，请补充切点或减小重叠".format(idx, cnt, max_f)
+    return True, ""
 
 
 def current_split_segments(scene):
     ensure_split_range_properties(scene)
     start, end = clamp_split_range(scene)
+    ov = max(0, int(getattr(scene, "jimeng_split_overlap_frames", 0) or 0))
+    if getattr(scene, "jimeng_split_mode", "FIXED") == "CUSTOM":
+        return compute_custom_split_segments(
+            start,
+            end,
+            getattr(scene, "jimeng_split_cut_points", ""),
+            overlap_frames=ov,
+        )
     chunk = clamp_split_chunk_frames(scene)
-    return compute_split_segments(start, end, chunk, protocol_frame_limit(scene), min_frame_limit(scene))
+    return compute_split_segments(start, end, chunk, protocol_frame_limit(scene), min_frame_limit(scene), overlap_frames=ov)
 
 
 def split_range_too_short(scene):
@@ -737,6 +819,9 @@ def split_input_signature(scene):
         "resolution": getattr(scene, "jimeng_resolution", "") or "",
         "split_start": int(getattr(scene, "jimeng_split_start", 0) or 0),
         "split_end": int(getattr(scene, "jimeng_split_end", 0) or 0),
+        "split_mode": getattr(scene, "jimeng_split_mode", "FIXED") or "FIXED",
+        "split_cut_points": getattr(scene, "jimeng_split_cut_points", "") or "",
+        "split_overlap": int(getattr(scene, "jimeng_split_overlap_frames", 0) or 0),
         "split_chunk": int(getattr(scene, "jimeng_split_chunk_frames", 0) or 0),
         "render_resolution_x": int(getattr(render, "resolution_x", 0) or 0),
         "render_resolution_y": int(getattr(render, "resolution_y", 0) or 0),
@@ -1344,10 +1429,206 @@ class JIMENG_OT_open_split_output_dir(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _iter_action_fcurves(action):
+    if action is None:
+        return []
+    fcurves = []
+    for layer in getattr(action, "layers", ()):
+        for strip in getattr(layer, "strips", ()):
+            for bag in getattr(strip, "channelbags", ()):
+                fcurves.extend(getattr(bag, "fcurves", ()))
+    if not fcurves and hasattr(action, "fcurves"):
+        fcurves.extend(action.fcurves)
+    return fcurves
+
+
+def _camera_angular_speeds(scene, camera, start_frame, end_frame):
+    start = int(start_frame)
+    end = int(end_frame)
+    action = getattr(getattr(camera, "animation_data", None), "action", None)
+    fcurves = _iter_action_fcurves(action)
+    quat_fc = {fc.array_index: fc for fc in fcurves if fc.data_path == "rotation_quaternion"}
+    euler_fc = {fc.array_index: fc for fc in fcurves if fc.data_path == "rotation_euler"}
+    quats = []
+
+    if len(quat_fc) == 4:
+        for fr in range(start, end + 1):
+            q = Quaternion((
+                quat_fc[0].evaluate(fr),
+                quat_fc[1].evaluate(fr),
+                quat_fc[2].evaluate(fr),
+                quat_fc[3].evaluate(fr),
+            )).normalized()
+            quats.append(q)
+    elif len(euler_fc) == 3:
+        mode = getattr(camera, "rotation_mode", "XYZ")
+        if mode == "QUATERNION":
+            mode = "XYZ"
+        for fr in range(start, end + 1):
+            e = Euler((
+                euler_fc[0].evaluate(fr),
+                euler_fc[1].evaluate(fr),
+                euler_fc[2].evaluate(fr),
+            ), mode)
+            quats.append(e.to_quaternion().normalized())
+    else:
+        orig_fr = scene.frame_current
+        try:
+            for fr in range(start, end + 1):
+                scene.frame_set(fr)
+                quats.append(camera.matrix_world.to_quaternion().normalized())
+        finally:
+            scene.frame_set(orig_fr)
+
+    n = len(quats)
+    raw = [0.0] * n
+    for i in range(n - 1):
+        ang = math.degrees(quats[i].rotation_difference(quats[i + 1]).angle)
+        raw[i] = ang
+    if n >= 2:
+        raw[-1] = raw[-2]
+    smooth = []
+    for i in range(n):
+        lo = max(0, i - 2)
+        hi = min(n, i + 3)
+        smooth.append(sum(raw[lo:hi]) / float(hi - lo))
+    return smooth
+
+
+def _solve_whip_cuts_dp(scores, start_frame, total_len, k, min_c, max_c):
+    min_0, min_m, min_l = min_c
+    max_0, max_m, max_l = max_c
+    neg_inf = -1.0
+    dp_prev = {}
+    parents = []
+    for c0 in range(min_0 - 1, min(total_len - 1, max_0)):
+        s = scores[c0]
+        dp_prev[c0] = (s, s)
+
+    for seg_idx in range(1, k - 1):
+        dp_cur = {}
+        parent_cur = {}
+        for c in range(0, total_len - min_l):
+            lo_prev = c - max_m
+            hi_prev = c - min_m
+            if hi_prev < 0:
+                continue
+            best = None
+            best_p = -1
+            for prev in range(max(0, lo_prev), hi_prev + 1):
+                val = dp_prev.get(prev)
+                if val is None:
+                    continue
+                cand = (min(val[0], scores[c]), val[1] + scores[c])
+                if best is None or cand > best:
+                    best = cand
+                    best_p = prev
+            if best is not None:
+                dp_cur[c] = best
+                parent_cur[c] = best_p
+        dp_prev = dp_cur
+        parents.append(parent_cur)
+
+    best_final = None
+    best_last_c = -1
+    for prev, val in dp_prev.items():
+        last_len = (total_len - 1) - prev
+        if min_l <= last_len <= max_l:
+            if best_final is None or val > best_final:
+                best_final = val
+                best_last_c = prev
+
+    if best_final is None:
+        return None
+    cuts_idx = [best_last_c]
+    cur = best_last_c
+    for parent_map in reversed(parents):
+        cur = parent_map[cur]
+        cuts_idx.append(cur)
+    cuts_idx.reverse()
+    return best_final, [int(start_frame) + idx for idx in cuts_idx]
+
+
+def detect_whip_pan_cut_points(scene, camera, start_frame, end_frame, max_frames, min_frames, overlap_frames=0):
+    start = int(start_frame)
+    end = int(end_frame)
+    total_len = end - start + 1
+    max_f = max(1, int(max_frames))
+    min_f = max(1, int(min_frames))
+    if total_len <= max_f:
+        return []
+
+    ov = max(0, min(int(overlap_frames), max(0, max_f - 2)))
+    pad_prev = ov // 2
+    pad_next = ov - pad_prev
+    max_0 = max(1, max_f - pad_prev)
+    max_m = max(1, max_f - ov)
+    max_l = max(1, max_f - pad_next)
+    req_0 = max(1, min_f - pad_prev)
+    req_m = max(1, min_f - ov)
+    req_l = max(1, min_f - pad_next)
+
+    k_min = 2
+    while k_min < 20 and (max_0 + max(0, k_min - 2) * max_m + max_l) < total_len:
+        k_min += 1
+
+    scores = _camera_angular_speeds(scene, camera, start, end)
+    pref_min = max(min_f, min(180, max_f // 3))
+
+    def solve_for_k(k):
+        pref_c = (min(max_0, max(req_0, pref_min)), min(max_m, max(req_m, pref_min)), min(max_l, max(req_l, pref_min)))
+        res = _solve_whip_cuts_dp(scores, start, total_len, k, pref_c, (max_0, max_m, max_l))
+        if res is not None:
+            return res
+        return _solve_whip_cuts_dp(scores, start, total_len, k, (req_0, req_m, req_l), (max_0, max_m, max_l))
+
+    best = solve_for_k(k_min)
+    extra = solve_for_k(k_min + 1)
+    if best is None and extra is None:
+        segs = compute_split_segments(start, end, max_f, max_f, min_f, overlap_frames=ov)
+        return [s[2] - pad_prev for s in segs[:-1]]
+    if best is None:
+        return extra[1]
+    if extra is not None and extra[0][0] > max(best[0][0] * 1.4, 0.35):
+        return extra[1]
+    return best[1]
+
+
+class JIMENG_OT_detect_split_cut_points(bpy.types.Operator):
+    bl_idname = "jimeng.detect_split_cut_points"
+    bl_label = "自动识别甩镜切点"
+    bl_description = "分析选中相机转速，优先在高速甩镜/动态模糊处推荐切点（每段严格不超过 720 帧）"
+
+    def execute(self, context):
+        scene = context.scene
+        camera = ensure_default_camera(scene)
+        if not camera or camera.type != "CAMERA":
+            self.report({"ERROR"}, "请先选择有效相机。")
+            return {"CANCELLED"}
+        ensure_split_range_properties(scene)
+        start, end = clamp_split_range(scene)
+        max_f = protocol_frame_limit(scene)
+        min_f = min_frame_limit(scene)
+        if (end - start + 1) < min_f:
+            self.report({"ERROR"}, "总帧数不足最小要求 {0} 帧。".format(min_f))
+            return {"CANCELLED"}
+        if int(getattr(scene, "jimeng_split_overlap_frames", 0) or 0) == 0 and (end - start + 1) > max_f:
+            scene.jimeng_split_overlap_frames = 10
+        ov = int(getattr(scene, "jimeng_split_overlap_frames", 0) or 0)
+        cuts = detect_whip_pan_cut_points(scene, camera, start, end, max_f, min_f, overlap_frames=ov)
+        scene.jimeng_split_mode = "CUSTOM"
+        scene.jimeng_split_cut_points = ", ".join(str(c) for c in cuts)
+        segs = current_split_segments(scene)
+        scene.jimeng_status = "已识别 {0} 个甩镜切点（共 {1} 段，重叠 {2} 帧）".format(len(cuts), len(segs), ov)
+        self.report({"INFO"}, scene.jimeng_status)
+        return {"FINISHED"}
+
+
 CLASSES = (
     JIMENG_OT_load_config,
     JIMENG_OT_use_scene_frame_range,
     JIMENG_OT_use_scene_split_range,
+    JIMENG_OT_detect_split_cut_points,
     JIMENG_OT_set_uploader_mode,
     JIMENG_OT_toggle_default_params,
     JIMENG_OT_upload_existing,

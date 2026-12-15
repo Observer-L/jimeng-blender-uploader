@@ -376,6 +376,30 @@ def register():
         options={"SKIP_SAVE"},
         update=_split_enabled_update,
     )
+    bpy.types.Scene.jimeng_split_mode = bpy.props.EnumProperty(
+        name="拆段方式",
+        description="选择按固定帧数等长拆段，或按指定切分帧号拆段",
+        items=(
+            ("FIXED", "等长拆段", "按每段帧数自动等长切分并均衡尾段"),
+            ("CUSTOM", "自定义切点", "按输入的切分帧号拆段（支持一键识别甩镜切点）"),
+        ),
+        default="FIXED",
+        options={"SKIP_SAVE"},
+    )
+    bpy.types.Scene.jimeng_split_cut_points = bpy.props.StringProperty(
+        name="切分帧",
+        description="逗号分隔的切分帧号（如 477, 1135, 1400）",
+        default="",
+        options={"SKIP_SAVE"},
+    )
+    bpy.types.Scene.jimeng_split_overlap_frames = bpy.props.IntProperty(
+        name="段间重叠",
+        description="相邻两段重叠的总帧数（平分到前段末尾与后段开头），便于后期动态模糊或叠化拼接",
+        default=0,
+        min=0,
+        max=60,
+        options={"SKIP_SAVE"},
+    )
     bpy.types.Scene.jimeng_split_start = bpy.props.IntProperty(
         name="总起始帧",
         default=1,
@@ -656,6 +680,9 @@ def unregister():
         "jimeng_frame_range_initialized",
         "jimeng_frame_range_manual",
         "jimeng_split_enabled",
+        "jimeng_split_mode",
+        "jimeng_split_cut_points",
+        "jimeng_split_overlap_frames",
         "jimeng_split_start",
         "jimeng_split_end",
         "jimeng_split_range_initialized",
