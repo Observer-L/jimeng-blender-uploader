@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import traceback
 import webbrowser
@@ -28,6 +29,20 @@ def _set_frame_range_from_source(scene, start, end, initialized=True):
             scene.jimeng_frame_end = int(end)
         if initialized and not getattr(scene, "jimeng_frame_range_initialized", False):
             scene.jimeng_frame_range_initialized = True
+    finally:
+        _FRAME_RANGE_SYNC_DEPTH -= 1
+
+
+def _set_split_range_from_source(scene, start, end, initialized=True):
+    global _FRAME_RANGE_SYNC_DEPTH
+    _FRAME_RANGE_SYNC_DEPTH += 1
+    try:
+        if int(getattr(scene, "jimeng_split_start", 0) or 0) != int(start):
+            scene.jimeng_split_start = int(start)
+        if int(getattr(scene, "jimeng_split_end", 0) or 0) != int(end):
+            scene.jimeng_split_end = int(end)
+        if initialized and not getattr(scene, "jimeng_split_range_initialized", False):
+            scene.jimeng_split_range_initialized = True
     finally:
         _FRAME_RANGE_SYNC_DEPTH -= 1
 
@@ -145,6 +160,7 @@ def update_dcc_protocol_properties(scene, config=None):
     )
     try:
         clamp_frame_range(scene)
+        clamp_split_chunk_frames(scene)
     except Exception:
         pass
     return config
@@ -155,10 +171,36 @@ def ensure_frame_range_properties(scene):
         _set_frame_range_from_source(scene, int(scene.frame_start), int(scene.frame_end))
 
 
+def ensure_split_range_properties(scene):
+    if not getattr(scene, "jimeng_split_range_initialized", False):
+        start, end = selected_camera_frame_range(scene)
+        _set_split_range_from_source(scene, int(start), int(end))
+
+
+def ensure_default_camera(scene):
+    """Default jimeng_camera to the active scene.camera (or first scene camera) when unset."""
+    current = getattr(scene, "jimeng_camera", None)
+    if current is not None and getattr(current, "type", None) == "CAMERA":
+        return current
+    active = getattr(scene, "camera", None)
+    if active is not None and getattr(active, "type", None) == "CAMERA":
+        scene.jimeng_camera = active
+        return active
+    for obj in getattr(scene, "objects", ()) or ():
+        if getattr(obj, "type", None) == "CAMERA":
+            scene.jimeng_camera = obj
+            return obj
+    return None
+
+
 def initialize_scene_defaults(scene):
+    ensure_default_camera(scene)
     scene.jimeng_resolution = dcc_config.DEFAULT_RESOLUTION_KEY
     scene.jimeng_frame_range_manual = False
     scene.jimeng_frame_range_initialized = False
+    scene.jimeng_split_range_manual = False
+    scene.jimeng_split_range_initialized = False
+    scene.jimeng_split_chunk_frames = protocol_frame_limit(scene)
     sync_selected_camera_export_parameters(scene, sync_frame_range=True)
 
 
@@ -431,6 +473,21 @@ def sync_selected_camera_export_parameters(scene, sync_frame_range=None):
     clamped_start, clamped_end = clamp_frame_range(scene)
     if (clamped_start, clamped_end) != before_clamp:
         changed = True
+
+    sync_split = bool(sync_frame_range) or not getattr(scene, "jimeng_split_range_manual", False)
+    if sync_split:
+        s_start, s_end = selected_camera_frame_range(scene)
+        if (
+            int(getattr(scene, "jimeng_split_start", 0) or 0) != int(s_start)
+            or int(getattr(scene, "jimeng_split_end", 0) or 0) != int(s_end)
+            or not getattr(scene, "jimeng_split_range_initialized", False)
+        ):
+            _set_split_range_from_source(scene, s_start, s_end)
+            changed = True
+    else:
+        ensure_split_range_properties(scene)
+    clamp_split_range(scene)
+    clamp_split_chunk_frames(scene)
     return changed
 
 
@@ -440,6 +497,15 @@ def selected_frame_range(scene):
     frame_end = int(scene.jimeng_frame_end)
     if frame_start > frame_end:
         raise ValueError("Frame Start must be less than or equal to Frame End.")
+    frame_count = frame_end - frame_start + 1
+    limit = effective_frame_limit(scene)
+    if frame_count > limit:
+        raise ValueError(
+            "Frame range exceeds selected camera max frames: {0} > {1}".format(
+                frame_count,
+                limit,
+            )
+        )
     return frame_start, frame_end
 
 
@@ -584,12 +650,119 @@ def clamp_frame_range(scene):
     if start > end:
         end = start
 
+    limit = effective_frame_limit(scene)
+    if end - start + 1 > limit:
+        end = start + limit - 1
     if (
         int(getattr(scene, "jimeng_frame_start", 0) or 0) != start
         or int(getattr(scene, "jimeng_frame_end", 0) or 0) != end
     ):
         _set_frame_range_from_source(scene, start, end, initialized=False)
     return start, end
+
+
+def clamp_split_range(scene):
+    start = int(getattr(scene, "jimeng_split_start", scene.frame_start))
+    end = int(getattr(scene, "jimeng_split_end", scene.frame_end))
+    if start > end:
+        end = start
+    if (
+        int(getattr(scene, "jimeng_split_start", 0) or 0) != start
+        or int(getattr(scene, "jimeng_split_end", 0) or 0) != end
+    ):
+        _set_split_range_from_source(scene, start, end, initialized=False)
+    return start, end
+
+
+def clamp_split_chunk_frames(scene):
+    max_f = protocol_frame_limit(scene)
+    min_f = min_frame_limit(scene)
+    cur = int(getattr(scene, "jimeng_split_chunk_frames", max_f) or max_f)
+    clamped = max(1, min(cur, max_f))
+    if max_f >= min_f:
+        clamped = max(min_f, clamped)
+    if int(getattr(scene, "jimeng_split_chunk_frames", 0) or 0) != clamped:
+        scene.jimeng_split_chunk_frames = clamped
+    return clamped
+
+
+def compute_split_segments(start_frame, end_frame, chunk_frames, max_frames, min_frames):
+    start = int(start_frame)
+    end = int(end_frame)
+    if end < start:
+        end = start
+    max_f = max(1, int(max_frames))
+    min_f = max(1, int(min_frames))
+    eff_chunk = max(1, min(int(chunk_frames), max_f))
+    if max_f >= min_f:
+        eff_chunk = max(min_f, eff_chunk)
+
+    segments = []
+    cur = start
+    while cur <= end:
+        seg_end = min(end, cur + eff_chunk - 1)
+        segments.append((cur, seg_end))
+        cur = seg_end + 1
+
+    if len(segments) >= 2:
+        last_s, last_e = segments[-1]
+        last_len = last_e - last_s + 1
+        if last_len < min_f:
+            need = min_f - last_len
+            prev_s, prev_e = segments[-2]
+            if (prev_e - prev_s + 1) - need >= min_f:
+                segments[-2] = (prev_s, prev_e - need)
+                segments[-1] = (last_s - need, last_e)
+
+    return [(idx, s, e) for idx, (s, e) in enumerate(segments, start=1)]
+
+
+def current_split_segments(scene):
+    ensure_split_range_properties(scene)
+    start, end = clamp_split_range(scene)
+    chunk = clamp_split_chunk_frames(scene)
+    return compute_split_segments(start, end, chunk, protocol_frame_limit(scene), min_frame_limit(scene))
+
+
+def split_range_too_short(scene):
+    ensure_split_range_properties(scene)
+    start, end = clamp_split_range(scene)
+    return (end - start + 1) < min_frame_limit(scene)
+
+
+def split_input_signature(scene):
+    render = scene.render
+    data = {
+        "camera": _camera_key(scene),
+        "resolution": getattr(scene, "jimeng_resolution", "") or "",
+        "split_start": int(getattr(scene, "jimeng_split_start", 0) or 0),
+        "split_end": int(getattr(scene, "jimeng_split_end", 0) or 0),
+        "split_chunk": int(getattr(scene, "jimeng_split_chunk_frames", 0) or 0),
+        "render_resolution_x": int(getattr(render, "resolution_x", 0) or 0),
+        "render_resolution_y": int(getattr(render, "resolution_y", 0) or 0),
+        "render_resolution_percentage": int(getattr(render, "resolution_percentage", 0) or 0),
+        "include_audio": bool(getattr(scene, "jimeng_include_audio", True)),
+    }
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def load_split_results(scene):
+    try:
+        data = json.loads(getattr(scene, "jimeng_split_results_json", "") or "{}")
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if data.get("signature") != split_input_signature(scene):
+        return {}
+    return data
+
+
+def save_split_results(scene, payload):
+    try:
+        scene.jimeng_split_results_json = json.dumps(payload, ensure_ascii=False)
+    except Exception:
+        scene.jimeng_split_results_json = "{}"
 
 
 def _save_scene_config(scene):
@@ -922,13 +1095,268 @@ class JIMENG_OT_copy_redirect_url(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class JIMENG_OT_use_scene_split_range(bpy.types.Operator):
+    bl_idname = "jimeng.use_scene_split_range"
+    bl_label = "Use Scene Split Range"
+    bl_description = "同步场景或选中相机的完整总帧范围（不截断）"
+
+    def execute(self, context):
+        scene = context.scene
+        start, end = selected_camera_frame_range(scene)
+        _set_split_range_from_source(scene, int(start), int(end))
+        scene.jimeng_split_range_manual = False
+        start, end = clamp_split_range(scene)
+        scene.jimeng_status = "Split frame range synced: {0}-{1}".format(start, end)
+        return {"FINISHED"}
+
+
+class _JIMENG_SplitRenderMixin:
+    def _prepare_split_context(self, scene):
+        _clear_run_status(scene)
+        _set_task(scene, "RUNNING", "", "")
+        _save_scene_config(scene)
+        _append_status(scene, "config", "progress", "Fetching DCC protocol config")
+        config = dcc_config.fetch_dcc_protocol_config(settings.DEFAULT_TARGET_URL)
+        dcc_config.validate_export_protocol(config)
+        update_dcc_protocol_properties(scene, config)
+        sync_selected_camera_export_parameters(scene, sync_frame_range=False)
+        if config.get("source") == "fallback":
+            _append_status(scene, "config", "fallback", config.get("warning") or "Using default DCC protocol")
+        else:
+            _append_status(scene, "config", "success", "Loaded DCC protocol config")
+        segments = current_split_segments(scene)
+        for _idx, seg_s, seg_e in segments:
+            dcc_config.validate_frame_range(config, seg_s, seg_e)
+        return config, segments
+
+
+class JIMENG_OT_render_split_all(_JIMENG_SplitRenderMixin, bpy.types.Operator):
+    bl_idname = "jimeng.render_split_all"
+    bl_label = "拆段渲染全部"
+    bl_description = "按每段帧数依次渲染所有分段为独立的 MP4 文件"
+
+    def execute(self, context):
+        scene = context.scene
+        stage = "config"
+        try:
+            config, segments = self._prepare_split_context(scene)
+            ensure_default_camera(scene)
+            camera = scene.jimeng_camera
+            if not camera or camera.type != "CAMERA":
+                raise viewport_render.ViewportRenderError("Choose a valid Blender camera before exporting to Dreamina.")
+            preview_mode = viewport_render.preview_mode_for_scene(scene)
+            batch_dir = viewport_render.split_batch_output_dir(scene, camera, preview_mode)
+            sig = split_input_signature(scene)
+            payload = {"signature": sig, "batch_dir": batch_dir, "segments": {}}
+
+            stage = "render"
+            for idx, seg_s, seg_e in segments:
+                _append_status(
+                    scene,
+                    "export",
+                    "progress",
+                    "Rendering part {0}/{1} ({2}-{3})".format(idx, len(segments), seg_s, seg_e),
+                )
+                seg_out = viewport_render.split_segment_output_path(
+                    batch_dir, camera, preview_mode, idx, seg_s, seg_e
+                )
+                video_path = viewport_render.render_preview_movie(
+                    scene, config, frame_range=(seg_s, seg_e), output_path=seg_out
+                )
+                stage = "validate"
+                dcc_config.validate_file_size(video_path, config)
+                size_bytes = os.path.getsize(video_path)
+                payload["segments"][str(idx)] = {
+                    "start": int(seg_s),
+                    "end": int(seg_e),
+                    "video_path": video_path,
+                    "size_bytes": int(size_bytes),
+                }
+                save_split_results(scene, payload)
+                if idx == 1:
+                    scene.jimeng_video_path = video_path
+                stage = "render"
+
+            _set_task(scene, "SUCCESS", "", "")
+            _append_status(scene, "export", "success", "Rendered all {0} segments".format(len(segments)))
+            self.report({"INFO"}, "拆段渲染完成，共生成 {0} 个视频分段。".format(len(segments)))
+            return {"FINISHED"}
+        except dcc_config.DccConfigError as exc:
+            _append_status(scene, "validate", "failed", str(exc))
+            _set_task(scene, "FAILED", "", _friendly_error(scene, exc, stage))
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        except Exception as exc:
+            _append_status(scene, "failed", "error", str(exc))
+            _set_task(scene, "FAILED", "", _friendly_error(scene, exc, stage))
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class JIMENG_OT_render_split_segment(_JIMENG_SplitRenderMixin, bpy.types.Operator):
+    bl_idname = "jimeng.render_split_segment"
+    bl_label = "重渲此段"
+    bl_description = "仅渲染或重新渲染指定分段"
+
+    segment_index: bpy.props.IntProperty(default=1, min=1)
+
+    def execute(self, context):
+        scene = context.scene
+        stage = "config"
+        try:
+            config, segments = self._prepare_split_context(scene)
+            target_seg = next((item for item in segments if item[0] == int(self.segment_index)), None)
+            if target_seg is None:
+                raise ValueError("Invalid segment index: {0}".format(self.segment_index))
+            idx, seg_s, seg_e = target_seg
+            ensure_default_camera(scene)
+            camera = scene.jimeng_camera
+            if not camera or camera.type != "CAMERA":
+                raise viewport_render.ViewportRenderError("Choose a valid Blender camera before exporting to Dreamina.")
+            preview_mode = viewport_render.preview_mode_for_scene(scene)
+
+            existing = load_split_results(scene)
+            batch_dir = existing.get("batch_dir", "") if isinstance(existing, dict) else ""
+            if not batch_dir or not os.path.isdir(batch_dir):
+                batch_dir = viewport_render.split_batch_output_dir(scene, camera, preview_mode)
+            seg_map = dict(existing.get("segments", {})) if isinstance(existing, dict) else {}
+
+            stage = "render"
+            _append_status(scene, "export", "progress", "Rendering part {0} ({1}-{2})".format(idx, seg_s, seg_e))
+            seg_out = viewport_render.split_segment_output_path(
+                batch_dir, camera, preview_mode, idx, seg_s, seg_e
+            )
+            video_path = viewport_render.render_preview_movie(
+                scene, config, frame_range=(seg_s, seg_e), output_path=seg_out
+            )
+            stage = "validate"
+            dcc_config.validate_file_size(video_path, config)
+            seg_map[str(idx)] = {
+                "start": int(seg_s),
+                "end": int(seg_e),
+                "video_path": video_path,
+                "size_bytes": int(os.path.getsize(video_path)),
+            }
+            save_split_results(
+                scene,
+                {"signature": split_input_signature(scene), "batch_dir": batch_dir, "segments": seg_map},
+            )
+            _set_task(scene, "SUCCESS", "", "")
+            _append_status(scene, "export", "success", "Rendered part {0}".format(idx))
+            self.report({"INFO"}, "第 {0} 段渲染完成。".format(idx))
+            return {"FINISHED"}
+        except dcc_config.DccConfigError as exc:
+            _append_status(scene, "validate", "failed", str(exc))
+            _set_task(scene, "FAILED", "", _friendly_error(scene, exc, stage))
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        except Exception as exc:
+            _append_status(scene, "failed", "error", str(exc))
+            _set_task(scene, "FAILED", "", _friendly_error(scene, exc, stage))
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def _resolve_ready_segment_path(scene, segment_index):
+    results = load_split_results(scene)
+    seg_map = results.get("segments", {}) if isinstance(results, dict) else {}
+    info = seg_map.get(str(int(segment_index)), {}) if isinstance(seg_map, dict) else {}
+    video_path = bpy.path.abspath(info.get("video_path", "") or "")
+    if not video_path or not os.path.isfile(video_path):
+        raise ValueError("第 {0} 段视频尚未生成或文件不存在。".format(segment_index))
+    return video_path
+
+
+class JIMENG_OT_preview_split_segment(bpy.types.Operator):
+    bl_idname = "jimeng.preview_split_segment"
+    bl_label = "预览分段"
+    bl_description = "打开并预览该分段视频"
+
+    segment_index: bpy.props.IntProperty(default=1, min=1)
+
+    def execute(self, context):
+        scene = context.scene
+        try:
+            video_path = _resolve_ready_segment_path(scene, self.segment_index)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        bpy.ops.wm.path_open(filepath=video_path)
+        self.report({"INFO"}, "已打开第 {0} 段预览视频。".format(self.segment_index))
+        return {"FINISHED"}
+
+
+class JIMENG_OT_upload_split_segment(bpy.types.Operator):
+    bl_idname = "jimeng.upload_split_segment"
+    bl_label = "上传分段至即梦"
+    bl_description = "将该分段视频导入到即梦生成页或画布"
+
+    segment_index: bpy.props.IntProperty(default=1, min=1)
+    target: bpy.props.StringProperty(default=upload_bridge.OPEN_TARGET_GENERATE)
+
+    def execute(self, context):
+        scene = context.scene
+        try:
+            open_target = str(self.target or upload_bridge.OPEN_TARGET_GENERATE)
+            if open_target not in upload_bridge.OPEN_TARGETS:
+                raise ValueError("Unsupported target: {0}".format(open_target))
+            video_path = _resolve_ready_segment_path(scene, self.segment_index)
+            config = dcc_config.fallback_config()
+            max_size = dcc_config.video_protocol(config).get("file_size")
+            result = upload_bridge.start_local_bridge(
+                video_path,
+                dcc_config.prompt_for_export(config, getattr(scene, "jimeng_prompt", "")),
+                settings.DEFAULT_TARGET_URL,
+                max_file_size=max_size,
+            )
+            redirect_url = result.get("redirect_url") or ""
+            if not redirect_url:
+                raise upload_bridge.UploadError("Failed to start local bridge for segment.")
+            transport_id = upload_bridge.create_transport_id()
+            open_url = upload_bridge.redirect_url_for_open_target(redirect_url, open_target, transport_id)
+        except Exception as exc:
+            msg = _friendly_error(scene, exc, "bridge")
+            scene.jimeng_status = msg
+            self.report({"ERROR"}, msg)
+            return {"CANCELLED"}
+
+        if not webbrowser.open(open_url, new=2):
+            scene.jimeng_status = variant.text("error_open_browser")
+            self.report({"ERROR"}, scene.jimeng_status)
+            return {"CANCELLED"}
+        self.report({"INFO"}, "已打开第 {0} 段上传页。".format(self.segment_index))
+        return {"FINISHED"}
+
+
+class JIMENG_OT_open_split_output_dir(bpy.types.Operator):
+    bl_idname = "jimeng.open_split_output_dir"
+    bl_label = "打开分段输出目录"
+    bl_description = "打开当前拆段渲染的视频文件夹"
+
+    def execute(self, context):
+        scene = context.scene
+        results = load_split_results(scene)
+        batch_dir = results.get("batch_dir", "") if isinstance(results, dict) else ""
+        if not batch_dir or not os.path.isdir(batch_dir):
+            self.report({"ERROR"}, "尚无拆段渲染输出目录。")
+            return {"CANCELLED"}
+        bpy.ops.wm.path_open(filepath=batch_dir)
+        return {"FINISHED"}
+
+
 CLASSES = (
     JIMENG_OT_load_config,
     JIMENG_OT_use_scene_frame_range,
+    JIMENG_OT_use_scene_split_range,
     JIMENG_OT_set_uploader_mode,
     JIMENG_OT_toggle_default_params,
     JIMENG_OT_upload_existing,
     JIMENG_OT_render_upload,
+    JIMENG_OT_render_split_all,
+    JIMENG_OT_render_split_segment,
+    JIMENG_OT_preview_split_segment,
+    JIMENG_OT_upload_split_segment,
+    JIMENG_OT_open_split_output_dir,
     JIMENG_OT_open_generate,
     JIMENG_OT_open_canvas,
     JIMENG_OT_preview_video,

@@ -186,6 +186,7 @@ def validate_export_protocol(config):
 def validate_frame_range(config, start_frame, end_frame):
     protocol = video_protocol(config)
     min_frame_num = _as_int(protocol.get("min_frame_num"), DEFAULT_MIN_FRAME_NUM)
+    max_frame_num = _as_int(protocol.get("max_frame_num"), 0)
     start = int(start_frame)
     end = int(end_frame)
     if start > end:
@@ -196,6 +197,13 @@ def validate_frame_range(config, start_frame, end_frame):
             "Frame range is shorter than DCC min_frame_num: {0} < {1}".format(
                 frame_count,
                 min_frame_num,
+            )
+        )
+    if max_frame_num > 0 and frame_count > max_frame_num:
+        raise DccConfigError(
+            "Frame range exceeds DCC max_frame_num: {0} > {1}".format(
+                frame_count,
+                max_frame_num,
             )
         )
 

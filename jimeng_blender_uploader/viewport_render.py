@@ -213,9 +213,13 @@ def _resolution(scene, _config):
 
 
 def _camera(scene):
-    camera = scene.jimeng_camera
+    camera = getattr(scene, "jimeng_camera", None)
     if camera and camera.type == "CAMERA":
         return camera
+    active = getattr(scene, "camera", None)
+    if active and active.type == "CAMERA":
+        scene.jimeng_camera = active
+        return active
     raise ViewportRenderError("Choose a valid Blender camera before exporting to Dreamina.")
 
 
@@ -237,6 +241,33 @@ def _output_path(scene, camera, preview_mode):
     return os.path.join(output_dir, "{0}_{1}_{2}.mp4".format(prefix, name, stamp))
 
 
+def split_batch_output_dir(scene, camera, preview_mode=None):
+    mode = preview_mode or preview_mode_for_scene(scene)
+    output_dir = bpy.path.abspath(scene.jimeng_output_dir or settings.default_output_dir())
+    if not os.path.isdir(output_dir):
+        os.makedirs(output_dir)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    name = camera.name.replace(os.sep, "_")
+    prefix = "material_preview" if mode == "material" else "white_model"
+    batch_dir = os.path.join(output_dir, "{0}_{1}_{2}_parts".format(prefix, name, stamp))
+    os.makedirs(batch_dir, exist_ok=True)
+    return batch_dir
+
+
+def split_segment_output_path(batch_dir, camera, preview_mode, index, start_frame, end_frame):
+    os.makedirs(batch_dir, exist_ok=True)
+    name = camera.name.replace(os.sep, "_")
+    prefix = "material_preview" if preview_mode == "material" else "white_model"
+    filename = "{0}_{1}_part{2:02d}_f{3:04d}-{4:04d}.mp4".format(
+        prefix,
+        name,
+        int(index),
+        int(start_frame),
+        int(end_frame),
+    )
+    return os.path.join(batch_dir, filename)
+
+
 def _frame_sequence_dir(output_path):
     root, _ext = os.path.splitext(output_path)
     frames_dir = root + "_frames"
@@ -253,12 +284,65 @@ def _first_existing_frame(frames_dir):
     return None
 
 
-def _image_sequence_to_mp4(frames_dir, output_path, fps, start_frame):
+def _vse_strips(scene):
+    se = getattr(scene, "sequence_editor", None)
+    if se is None:
+        return ()
+    if hasattr(se, "strips"):
+        return se.strips
+    return getattr(se, "sequences", ())
+
+
+def scene_has_audible_vse_audio(scene):
+    """Return True when scene has at least one unmuted, audible SOUND strip in VSE."""
+    if scene is None or getattr(scene, "use_audio", False):
+        return False
+    for strip in _vse_strips(scene):
+        if getattr(strip, "type", "") != "SOUND":
+            continue
+        if getattr(strip, "mute", False):
+            continue
+        if getattr(strip, "volume", 1.0) <= 0.0:
+            continue
+        return True
+    return False
+
+
+def _export_segment_audio_wav(scene, frames_dir):
+    """Mix down VSE audio for the current [scene.frame_start .. scene.frame_end] range to WAV."""
+    if not getattr(scene, "jimeng_include_audio", True):
+        return None
+    if not scene_has_audible_vse_audio(scene):
+        return None
+    audio_path = os.path.join(frames_dir, "audio.wav")
+    if os.path.exists(audio_path):
+        try:
+            os.unlink(audio_path)
+        except OSError:
+            pass
+    try:
+        bpy.ops.sound.mixdown(
+            filepath=audio_path,
+            relative_path=False,
+            check_existing=False,
+            container="WAV",
+            codec="PCM",
+            format="S16",
+        )
+    except Exception:
+        return None
+    if not os.path.isfile(audio_path) or os.path.getsize(audio_path) <= 44:
+        return None
+    return audio_path
+
+
+def _image_sequence_to_mp4(frames_dir, output_path, fps, start_frame, audio_path=None):
     first_frame = _first_existing_frame(frames_dir)
     if not first_frame:
         raise ViewportRenderError("Blender did not create any PNG frames: {0}".format(frames_dir))
 
     input_pattern = os.path.join(frames_dir, "frame_%04d.png")
+    has_audio = bool(audio_path and os.path.isfile(audio_path) and os.path.getsize(audio_path) > 44)
     arguments = [
         "-y",
         "-framerate",
@@ -267,24 +351,52 @@ def _image_sequence_to_mp4(frames_dir, output_path, fps, start_frame):
         str(int(start_frame)),
         "-i",
         input_pattern,
-        "-vf",
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv,format=yuv420p",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-color_range",
-        "tv",
-        "-tag:v",
-        "avc1",
-        "-movflags",
-        "+faststart",
-        output_path,
     ]
+    if has_audio:
+        arguments.extend(["-i", audio_path])
+    arguments.extend(
+        [
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_range",
+            "tv",
+            "-tag:v",
+            "avc1",
+        ]
+    )
+    if has_audio:
+        arguments.extend(
+            [
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-shortest",
+            ]
+        )
+    arguments.extend(
+        [
+            "-movflags",
+            "+faststart",
+            output_path,
+        ]
+    )
     try:
         upload_bridge.run_ffmpeg(arguments, output_path=output_path)
     except upload_bridge.UploadError as exc:
@@ -380,14 +492,22 @@ def _material_preview_view(scene, camera):
             _set_attr(obj, attr, value)
 
 
-def render_preview_movie(scene, config=None):
+def render_preview_movie(scene, config=None, frame_range=None, output_path=None):
     config = config or dcc_config.fallback_config()
     camera = _camera(scene)
-    frame_start, frame_end = _frame_range(scene)
+    if frame_range is not None:
+        frame_start, frame_end = int(frame_range[0]), int(frame_range[1])
+        if frame_start > frame_end:
+            raise ViewportRenderError("Frame Start must be less than or equal to Frame End.")
+    else:
+        frame_start, frame_end = _frame_range(scene)
     width, height = _resolution(scene, config)
     fps = int(dcc_config.video_protocol(config).get("fps") or dcc_config.DEFAULT_FPS)
     preview_mode = preview_mode_for_scene(scene)
-    output_path = _output_path(scene, camera, preview_mode)
+    if output_path:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    else:
+        output_path = _output_path(scene, camera, preview_mode)
     frames_dir = _frame_sequence_dir(output_path)
 
     render = scene.render
@@ -422,6 +542,7 @@ def render_preview_movie(scene, config=None):
             }
         )
 
+    audio_path = None
     try:
         scene.camera = camera
         scene.frame_start = frame_start
@@ -444,6 +565,7 @@ def render_preview_movie(scene, config=None):
             _set_attr(shading, "light", "STUDIO")
             _set_attr(shading, "show_xray", False)
             bpy.ops.render.opengl(animation=True, view_context=False)
+        audio_path = _export_segment_audio_wav(scene, frames_dir)
     except Exception as exc:
         raise ViewportRenderError("Blender viewport render failed: {0}".format(exc))
     finally:
@@ -473,6 +595,7 @@ def render_preview_movie(scene, config=None):
             output_path,
             fps,
             frame_start,
+            audio_path=audio_path,
         )
     finally:
         try:

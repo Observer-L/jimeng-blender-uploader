@@ -43,6 +43,7 @@ def input_signature(scene):
                 "render_resolution_percentage": int(
                     getattr(render, "resolution_percentage", 0) or 0
                 ),
+                "include_audio": bool(getattr(scene, "jimeng_include_audio", True)),
             }
         )
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

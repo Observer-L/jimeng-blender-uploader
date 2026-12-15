@@ -6,7 +6,7 @@ import os
 
 import bpy
 
-from . import dcc_config, operators, settings, state, upload_bridge, variant
+from . import dcc_config, operators, settings, state, upload_bridge, variant, viewport_render
 
 
 def _label_factor(context):
@@ -228,20 +228,58 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
             resolution_split = _form_split(box, label_factor, variant.text("resolution"), context=context)
             resolution_split.prop(scene, "jimeng_resolution", text="")
 
-            frame_split = _form_split(box, label_factor, variant.text("frame_range"), context=context)
-            frame_row = frame_split.row(align=True)
-            frame_row.prop(scene, "jimeng_frame_start", text="")
-            frame_row.prop(scene, "jimeng_frame_end", text="")
-            frame_row.prop_enum(
-                scene,
-                "jimeng_panel_actions",
-                "SYNC_FRAME_RANGE",
-                text="",
-                icon="FILE_REFRESH",
-                translate=False,
-            )
+            split_mode = bool(getattr(scene, "jimeng_split_enabled", False))
+            split_toggle = _form_split(box, label_factor, "渲染模式", context=context)
+            split_toggle.prop(scene, "jimeng_split_enabled", text="开启拆段渲染（超30s自动分段）", translate=False)
 
-            _hint_row(box, label_factor, "帧范围无上限")
+            if split_mode:
+                split_frame_split = _form_split(box, label_factor, "总帧范围", context=context)
+                split_frame_row = split_frame_split.row(align=True)
+                split_frame_row.prop(scene, "jimeng_split_start", text="")
+                split_frame_row.prop(scene, "jimeng_split_end", text="")
+                split_frame_row.operator(
+                    "jimeng.use_scene_split_range",
+                    text="",
+                    icon="FILE_REFRESH",
+                )
+
+                chunk_split = _form_split(box, label_factor, "每段帧数", context=context)
+                chunk_split.prop(scene, "jimeng_split_chunk_frames", text="")
+
+                min_f = operators.min_frame_limit(scene)
+                max_f = operators.protocol_frame_limit(scene)
+                _hint_row(box, label_factor, "单段范围 {0}–{1} 帧（即梦单次最长 30s）".format(min_f, max_f))
+            else:
+                frame_split = _form_split(box, label_factor, variant.text("frame_range"), context=context)
+                frame_row = frame_split.row(align=True)
+                frame_row.prop(scene, "jimeng_frame_start", text="")
+                frame_row.prop(scene, "jimeng_frame_end", text="")
+                frame_row.prop_enum(
+                    scene,
+                    "jimeng_panel_actions",
+                    "SYNC_FRAME_RANGE",
+                    text="",
+                    icon="FILE_REFRESH",
+                    translate=False,
+                )
+
+                _hint_row(box, label_factor, variant.text("max_frames", count=scene.jimeng_frame_limit_display))
+                total_scene_frames = operators.selected_camera_frame_count(scene)
+                if total_scene_frames > operators.protocol_frame_limit(scene):
+                    _hint_row(
+                        box,
+                        label_factor,
+                        "场景共 {0} 帧，开启“拆段渲染”可自动分段".format(total_scene_frames),
+                    )
+
+            audio_split = _form_split(box, label_factor, "音频", context=context)
+            has_vse_audio = viewport_render.scene_has_audible_vse_audio(scene)
+            audio_label = (
+                "导出场景音频（已检测到 VSE 音轨）"
+                if has_vse_audio
+                else "导出场景音频（当前无 VSE 音轨）"
+            )
+            audio_split.prop(scene, "jimeng_include_audio", text=audio_label, translate=False)
 
             icon = "TRIA_DOWN" if scene.jimeng_default_params_expanded else "TRIA_RIGHT"
             params_row = box.row(align=True)
@@ -296,6 +334,79 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
                 preview_ready=preview_ready,
                 task_running=task_running,
             )
+        elif getattr(scene, "jimeng_split_enabled", False):
+            segments = operators.current_split_segments(scene)
+            split_results = operators.load_split_results(scene)
+            seg_map = split_results.get("segments", {}) if isinstance(split_results, dict) else {}
+            batch_dir = split_results.get("batch_dir", "") if isinstance(split_results, dict) else ""
+            too_short = operators.split_range_too_short(scene)
+
+            row = _action_row(box, label_factor=label_factor)
+            main_action = row.row(align=True)
+            main_action.enabled = bool(scene.jimeng_camera) and not too_short and not task_running
+            main_action.operator(
+                "jimeng.render_split_all",
+                text="拆段渲染全部（共 {0} 段）".format(len(segments)),
+                translate=False,
+            )
+            dir_btn = row.row(align=True)
+            dir_btn.enabled = bool(batch_dir and os.path.isdir(batch_dir)) and not task_running
+            dir_btn.operator("jimeng.open_split_output_dir", text="", icon="FOLDER_REDIRECT")
+
+            if too_short:
+                _button_hint_row(
+                    box,
+                    variant.text(
+                        "min_frames_hint",
+                        count=operators.min_frame_limit(scene),
+                        seconds=dcc_config.DEFAULT_MIN_DURATION_SECONDS,
+                    ),
+                )
+
+            fps_val = float(max(1, int(getattr(scene, "jimeng_dcc_fps", dcc_config.DEFAULT_FPS) or dcc_config.DEFAULT_FPS)))
+            seg_container = box.box()
+            for idx, seg_s, seg_e in segments:
+                dur = (seg_e - seg_s + 1) / fps_val
+                info = seg_map.get(str(idx), {}) if isinstance(seg_map, dict) else {}
+                seg_path = bpy.path.abspath(info.get("video_path", "") or "")
+                seg_ready = bool(
+                    seg_path
+                    and os.path.isfile(seg_path)
+                    and int(info.get("start", -1)) == int(seg_s)
+                    and int(info.get("end", -1)) == int(seg_e)
+                )
+                status_text = (
+                    "已就绪 {0}".format(dcc_config.format_bytes(os.path.getsize(seg_path)))
+                    if seg_ready
+                    else "待渲染"
+                )
+                seg_row = seg_container.row(align=True)
+                seg_row.label(
+                    text="#{0} {1}-{2} ({3:.1f}s) · {4}".format(idx, seg_s, seg_e, dur, status_text),
+                    translate=False,
+                )
+
+                ren_btn = seg_row.row(align=True)
+                ren_btn.enabled = bool(scene.jimeng_camera) and not too_short and not task_running
+                op_r = ren_btn.operator("jimeng.render_split_segment", text="", icon="RENDER_ANIMATION")
+                op_r.segment_index = idx
+
+                play_btn = seg_row.row(align=True)
+                play_btn.enabled = seg_ready and not task_running
+                op_p = play_btn.operator("jimeng.preview_split_segment", text="", icon="PLAY")
+                op_p.segment_index = idx
+
+                gen_btn = seg_row.row(align=True)
+                gen_btn.enabled = seg_ready and not task_running
+                op_g = gen_btn.operator("jimeng.upload_split_segment", text="生成", translate=False)
+                op_g.segment_index = idx
+                op_g.target = "generate"
+
+                cvs_btn = seg_row.row(align=True)
+                cvs_btn.enabled = seg_ready and not task_running
+                op_c = cvs_btn.operator("jimeng.upload_split_segment", text="画布", translate=False)
+                op_c.segment_index = idx
+                op_c.target = "canvas"
         else:
             row = _action_row(box, label_factor=label_factor)
             main_action = row.row(align=True)
@@ -316,7 +427,7 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
                 task_running=task_running,
             )
 
-        if mode != "EXISTING" and operators.selected_ui_frame_range_too_short(scene):
+        if mode != "EXISTING" and not getattr(scene, "jimeng_split_enabled", False) and operators.selected_ui_frame_range_too_short(scene):
             _button_hint_row(
                 box,
                 variant.text(
@@ -329,7 +440,8 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
         if task_state == "FAILED":
             _error_row(box, getattr(scene, "jimeng_error_message", ""))
 
-        _browser_destination_area(box, scene, label_factor, context=context)
+        if mode == "EXISTING" or not getattr(scene, "jimeng_split_enabled", False):
+            _browser_destination_area(box, scene, label_factor, context=context)
 
 
 CLASSES = (VIEW3D_PT_jimeng_uploader,)

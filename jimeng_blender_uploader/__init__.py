@@ -30,6 +30,7 @@ operators = importlib.reload(operators)
 panel = importlib.reload(panel)
 
 _FRAME_RANGE_UPDATING = False
+_SPLIT_RANGE_UPDATING = False
 _EXPORT_SYNC_INTERVAL_SECONDS = 3.0
 _DESTINATION_ACTION_GENERATE = 1
 _DESTINATION_ACTION_CANVAS = 2
@@ -128,6 +129,7 @@ def _camera_update(scene, _context):
     scene.jimeng_active_camera_key = _camera_key(getattr(scene, "jimeng_camera", None))
     try:
         scene.jimeng_frame_range_manual = False
+        scene.jimeng_split_range_manual = False
         operators.sync_selected_camera_export_parameters(scene, sync_frame_range=True)
     except Exception:
         pass
@@ -203,6 +205,42 @@ def _frame_range_update(scene, _context):
     finally:
         _FRAME_RANGE_UPDATING = False
     _invalidate_link(scene)
+
+
+def _split_enabled_update(scene, _context):
+    try:
+        operators.ensure_split_range_properties(scene)
+        operators.clamp_split_chunk_frames(scene)
+    except Exception:
+        pass
+
+
+def _split_range_update(scene, _context):
+    global _SPLIT_RANGE_UPDATING
+    if _SPLIT_RANGE_UPDATING:
+        return
+    if not operators.frame_range_syncing():
+        scene.jimeng_split_range_manual = True
+    try:
+        _SPLIT_RANGE_UPDATING = True
+        operators.clamp_split_range(scene)
+    except Exception:
+        pass
+    finally:
+        _SPLIT_RANGE_UPDATING = False
+
+
+def _split_chunk_update(scene, _context):
+    global _SPLIT_RANGE_UPDATING
+    if _SPLIT_RANGE_UPDATING:
+        return
+    try:
+        _SPLIT_RANGE_UPDATING = True
+        operators.clamp_split_chunk_frames(scene)
+    except Exception:
+        pass
+    finally:
+        _SPLIT_RANGE_UPDATING = False
 
 
 def _sync_export_parameters_timer():
@@ -330,6 +368,60 @@ def register():
         name="Jimeng Frame Range Manual",
         default=False,
         options={"SKIP_SAVE"},
+    )
+    bpy.types.Scene.jimeng_split_enabled = bpy.props.BoolProperty(
+        name="拆段渲染",
+        description="将超过上限的帧范围拆分为多段（每段不超过最大帧数）依次渲染",
+        default=False,
+        options={"SKIP_SAVE"},
+        update=_split_enabled_update,
+    )
+    bpy.types.Scene.jimeng_split_start = bpy.props.IntProperty(
+        name="总起始帧",
+        default=1,
+        min=-100000,
+        max=100000,
+        options={"SKIP_SAVE"},
+        update=_split_range_update,
+    )
+    bpy.types.Scene.jimeng_split_end = bpy.props.IntProperty(
+        name="总结束帧",
+        default=120,
+        min=-100000,
+        max=100000,
+        options={"SKIP_SAVE"},
+        update=_split_range_update,
+    )
+    bpy.types.Scene.jimeng_split_range_initialized = bpy.props.BoolProperty(
+        name="Jimeng Split Range Initialized",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+    bpy.types.Scene.jimeng_split_range_manual = bpy.props.BoolProperty(
+        name="Jimeng Split Range Manual",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+    bpy.types.Scene.jimeng_split_chunk_frames = bpy.props.IntProperty(
+        name="每段帧数",
+        description="每段最大帧数（不得超过即梦单视频帧数上限）",
+        default=dcc_config.DEFAULT_DURATION * dcc_config.DEFAULT_FPS,
+        min=1,
+        max=100000,
+        options={"SKIP_SAVE"},
+        update=_split_chunk_update,
+    )
+    bpy.types.Scene.jimeng_split_results_json = bpy.props.StringProperty(
+        name="Split Render Results",
+        default="{}",
+        options={"SKIP_SAVE"},
+    )
+    bpy.types.Scene.jimeng_include_audio = bpy.props.BoolProperty(
+        name="导出音频",
+        description="导出视频时自动混入序列编辑器（VSE）中对应帧范围的音频轨（AAC）",
+        default=True,
+        options={"SKIP_SAVE"},
+        update=_invalidate_link,
     )
     bpy.types.Scene.jimeng_default_params_expanded = bpy.props.BoolProperty(
         name=variant.text("default_params_tooltip"),
@@ -563,6 +655,14 @@ def unregister():
         "jimeng_frame_end",
         "jimeng_frame_range_initialized",
         "jimeng_frame_range_manual",
+        "jimeng_split_enabled",
+        "jimeng_split_start",
+        "jimeng_split_end",
+        "jimeng_split_range_initialized",
+        "jimeng_split_range_manual",
+        "jimeng_split_chunk_frames",
+        "jimeng_split_results_json",
+        "jimeng_include_audio",
         "jimeng_default_params_expanded",
         "jimeng_prompt",
         "jimeng_redirect_url",
