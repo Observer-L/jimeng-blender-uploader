@@ -293,14 +293,36 @@ def _vse_strips(scene):
     return getattr(se, "sequences", ())
 
 
+def _use_audio_enabled_value():
+    """Return the Scene.use_audio value that enables VSE audio output in this Blender version.
+
+    Blender 4.x uses use_audio as Mute Audio (False = audible), whereas
+    Blender 5.0+ inverted it to Play Audio (True = audible).
+    """
+    return tuple(getattr(bpy.app, "version", (4, 0, 0))) >= (5, 0, 0)
+
+
+def _strip_channel_muted(scene, strip):
+    se = getattr(scene, "sequence_editor", None)
+    channels = getattr(se, "channels", None) if se is not None else None
+    ch_idx = getattr(strip, "channel", None)
+    if channels is None or ch_idx is None:
+        return False
+    try:
+        ch = channels[ch_idx]
+        return bool(getattr(ch, "mute", False))
+    except Exception:
+        return False
+
+
 def scene_has_audible_vse_audio(scene):
     """Return True when scene has at least one unmuted, audible SOUND strip in VSE."""
-    if scene is None or getattr(scene, "use_audio", False):
+    if scene is None:
         return False
     for strip in _vse_strips(scene):
         if getattr(strip, "type", "") != "SOUND":
             continue
-        if getattr(strip, "mute", False):
+        if getattr(strip, "mute", False) or _strip_channel_muted(scene, strip):
             continue
         if getattr(strip, "volume", 1.0) <= 0.0:
             continue
@@ -320,7 +342,11 @@ def _export_segment_audio_wav(scene, frames_dir):
             os.unlink(audio_path)
         except OSError:
             pass
+    prev_use_audio = getattr(scene, "use_audio", None)
     try:
+        # Ensure VSE audio is unmuted during mixdown regardless of Blender 4.x/5.x inversion.
+        if prev_use_audio is not None:
+            scene.use_audio = _use_audio_enabled_value()
         bpy.ops.sound.mixdown(
             filepath=audio_path,
             relative_path=False,
@@ -331,6 +357,12 @@ def _export_segment_audio_wav(scene, frames_dir):
         )
     except Exception:
         return None
+    finally:
+        if prev_use_audio is not None:
+            try:
+                scene.use_audio = prev_use_audio
+            except Exception:
+                pass
     if not os.path.isfile(audio_path) or os.path.getsize(audio_path) <= 44:
         return None
     return audio_path
