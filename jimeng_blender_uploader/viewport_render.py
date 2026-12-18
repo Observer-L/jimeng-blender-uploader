@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import os
 import shutil
+import struct
 from contextlib import contextmanager
 
 import bpy
@@ -284,6 +285,93 @@ def _first_existing_frame(frames_dir):
     return None
 
 
+def _validate_rendered_frames(frames_dir, start_frame, end_frame=None):
+    """Verify rendered PNG frames exist and cover the full consecutive range without step gaps."""
+    png_names = {
+        name for name in os.listdir(frames_dir) if name.lower().endswith(".png")
+    }
+    if not png_names:
+        raise ViewportRenderError("Blender did not create any PNG frames: {0}".format(frames_dir))
+
+    if end_frame is None:
+        return len(png_names)
+
+    start_i = int(start_frame)
+    end_i = int(end_frame)
+    expected_count = max(1, end_i - start_i + 1)
+    missing = [
+        frame
+        for frame in range(start_i, end_i + 1)
+        if "frame_{0:04d}.png".format(frame) not in png_names
+    ]
+    if missing:
+        sample = ", ".join(str(frame) for frame in missing[:5])
+        if len(missing) > 5:
+            sample += ", ..."
+        raise ViewportRenderError(
+            "Incomplete PNG sequence in {0}: expected {1} consecutive frames ({2}..{3}), "
+            "found {4} PNG(s); first missing: {5}".format(
+                frames_dir, expected_count, start_i, end_i, len(png_names), sample
+            )
+        )
+    return expected_count
+
+
+def _mp4_video_frame_count(mp4_path):
+    """Return encoded video sample count from MP4 stsz box, or None if unavailable."""
+    try:
+        with open(mp4_path, "rb") as stream:
+            data = stream.read()
+    except OSError:
+        return None
+
+    size_total = len(data)
+
+    def _find_boxes(start, end):
+        pos = start
+        while pos + 8 <= end:
+            box_size, box_type = struct.unpack(">I4s", data[pos : pos + 8])
+            header_len = 8
+            if box_size == 1:
+                if pos + 16 > end:
+                    break
+                box_size = struct.unpack(">Q", data[pos + 8 : pos + 16])[0]
+                header_len = 16
+            elif box_size == 0:
+                box_size = end - pos
+            if box_size < header_len or pos + box_size > end:
+                break
+            yield box_type.decode("latin1"), pos + header_len, pos + box_size
+            pos += box_size
+
+    def _scan_trak(start, end):
+        handler = None
+        sample_count = None
+        for btype, bstart, bend in _find_boxes(start, end):
+            if btype == "mdia":
+                for mtype, mstart, mend in _find_boxes(bstart, bend):
+                    if mtype == "hdlr" and mstart + 12 <= mend:
+                        handler = data[mstart + 8 : mstart + 12].decode("latin1")
+                    elif mtype == "minf":
+                        for stype, sstart, send in _find_boxes(mstart, mend):
+                            if stype == "stbl":
+                                for xtype, xstart, xend in _find_boxes(sstart, send):
+                                    if xtype == "stsz" and xstart + 12 <= xend:
+                                        sample_count = struct.unpack(">I", data[xstart + 8 : xstart + 12])[0]
+        if handler == "vide":
+            return sample_count
+        return None
+
+    for btype, bstart, bend in _find_boxes(0, size_total):
+        if btype == "moov":
+            for ttype, tstart, tend in _find_boxes(bstart, bend):
+                if ttype == "trak":
+                    cnt = _scan_trak(tstart, tend)
+                    if cnt is not None:
+                        return cnt
+    return None
+
+
 def _vse_strips(scene):
     se = getattr(scene, "sequence_editor", None)
     if se is None:
@@ -368,17 +456,17 @@ def _export_segment_audio_wav(scene, frames_dir):
     return audio_path
 
 
-def _image_sequence_to_mp4(frames_dir, output_path, fps, start_frame, audio_path=None):
-    first_frame = _first_existing_frame(frames_dir)
-    if not first_frame:
-        raise ViewportRenderError("Blender did not create any PNG frames: {0}".format(frames_dir))
+def _image_sequence_to_mp4(frames_dir, output_path, fps, start_frame, audio_path=None, end_frame=None):
+    frame_count = _validate_rendered_frames(frames_dir, start_frame, end_frame=end_frame)
+    fps_value = int(fps) or 24
+    video_duration = float(frame_count) / float(fps_value)
 
     input_pattern = os.path.join(frames_dir, "frame_%04d.png")
     has_audio = bool(audio_path and os.path.isfile(audio_path) and os.path.getsize(audio_path) > 44)
     arguments = [
         "-y",
         "-framerate",
-        str(int(fps) or 24),
+        str(fps_value),
         "-start_number",
         str(int(start_frame)),
         "-i",
@@ -411,6 +499,8 @@ def _image_sequence_to_mp4(frames_dir, output_path, fps, start_frame, audio_path
                 "0:v:0",
                 "-map",
                 "1:a:0",
+                "-af",
+                "apad=whole_dur={0:.6f}".format(video_duration),
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -436,6 +526,15 @@ def _image_sequence_to_mp4(frames_dir, output_path, fps, start_frame, audio_path
 
     if not os.path.exists(output_path) or os.path.getsize(output_path) <= 0:
         raise ViewportRenderError("MP4 conversion did not create a valid file: {0}".format(output_path))
+    if end_frame is not None:
+        expected_frames = max(1, int(end_frame) - int(start_frame) + 1)
+        encoded_frames = _mp4_video_frame_count(output_path)
+        if expected_frames > 1 and encoded_frames is not None and encoded_frames < expected_frames:
+            raise ViewportRenderError(
+                "Encoded MP4 has only {0}/{1} video frames: {2}".format(
+                    encoded_frames, expected_frames, output_path
+                )
+            )
     return output_path
 
 
@@ -553,11 +652,18 @@ def render_preview_movie(scene, config=None, frame_range=None, output_path=None)
         "frame_current": scene.frame_current,
         "frame_start": scene.frame_start,
         "frame_end": scene.frame_end,
+        "frame_step": getattr(scene, "frame_step", 1),
+        "use_preview_range": getattr(scene, "use_preview_range", False),
         "engine": render.engine,
         "filepath": render.filepath,
         "resolution_x": render.resolution_x,
         "resolution_y": render.resolution_y,
         "resolution_percentage": render.resolution_percentage,
+        "use_file_extension": getattr(render, "use_file_extension", True),
+        "use_overwrite": getattr(render, "use_overwrite", True),
+        "use_placeholder": getattr(render, "use_placeholder", False),
+        "use_multiview": getattr(render, "use_multiview", False),
+        "media_type": getattr(image_settings, "media_type", None),
         "file_format": image_settings.file_format,
         "shading_color_type": getattr(shading, "color_type", None),
         "shading_single_color": getattr(shading, "single_color", None),
@@ -579,12 +685,19 @@ def render_preview_movie(scene, config=None, frame_range=None, output_path=None)
         scene.camera = camera
         scene.frame_start = frame_start
         scene.frame_end = frame_end
+        _set_attr(scene, "frame_step", 1)
+        _set_attr(scene, "use_preview_range", False)
         scene.frame_set(frame_start)
         render.filepath = os.path.join(frames_dir, "frame_")
         render.resolution_x = width
         render.resolution_y = height
         render.resolution_percentage = 100
-
+        _set_attr(render, "use_file_extension", True)
+        _set_attr(render, "use_overwrite", True)
+        _set_attr(render, "use_placeholder", False)
+        _set_attr(render, "use_multiview", False)
+        if previous["media_type"] is not None:
+            _set_attr(image_settings, "media_type", "IMAGE")
         image_settings.file_format = "PNG"
 
         if preview_mode == "material":
@@ -604,13 +717,21 @@ def render_preview_movie(scene, config=None, frame_range=None, output_path=None)
         scene.camera = previous["camera"]
         scene.frame_start = previous["frame_start"]
         scene.frame_end = previous["frame_end"]
+        _set_attr(scene, "frame_step", previous["frame_step"])
+        _set_attr(scene, "use_preview_range", previous["use_preview_range"])
         scene.frame_set(previous["frame_current"])
         render.engine = previous["engine"]
         render.filepath = previous["filepath"]
         render.resolution_x = previous["resolution_x"]
         render.resolution_y = previous["resolution_y"]
         render.resolution_percentage = previous["resolution_percentage"]
-        image_settings.file_format = previous["file_format"]
+        _set_attr(render, "use_file_extension", previous["use_file_extension"])
+        _set_attr(render, "use_overwrite", previous["use_overwrite"])
+        _set_attr(render, "use_placeholder", previous["use_placeholder"])
+        _set_attr(render, "use_multiview", previous["use_multiview"])
+        if previous["media_type"] is not None:
+            _set_attr(image_settings, "media_type", previous["media_type"])
+        _set_attr(image_settings, "file_format", previous["file_format"])
         if ffmpeg:
             _set_attr(ffmpeg, "format", previous.get("ffmpeg_format"))
             _set_attr(ffmpeg, "codec", previous.get("ffmpeg_codec"))
@@ -628,6 +749,7 @@ def render_preview_movie(scene, config=None, frame_range=None, output_path=None)
             fps,
             frame_start,
             audio_path=audio_path,
+            end_frame=frame_end,
         )
     finally:
         try:
