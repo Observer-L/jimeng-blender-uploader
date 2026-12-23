@@ -5,16 +5,35 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import traceback
 import webbrowser
 
 import bpy
 from mathutils import Euler, Quaternion
 
-from . import dcc_config, settings, state, upload_bridge, variant, viewport_render
+from . import canvas_cli, dcc_config, settings, state, upload_bridge, variant, viewport_render
 
 
 _FRAME_RANGE_SYNC_DEPTH = 0
+_CLI_CANVAS_CACHE = []
+
+
+def get_cached_cli_canvases():
+    return list(_CLI_CANVAS_CACHE)
+
+
+def set_cached_cli_canvases(items):
+    global _CLI_CANVAS_CACHE
+    _CLI_CANVAS_CACHE = list(items or [])
+
+
+def cli_canvas_display_name(project_id):
+    pid = str(project_id or "").strip().lower()
+    for item in _CLI_CANVAS_CACHE:
+        if str(item.get("project_id") or "").strip().lower() == pid:
+            return str(item.get("name") or pid[:8])
+    return pid[:8] if pid else ""
 
 
 def frame_range_syncing():
@@ -1143,6 +1162,237 @@ class JIMENG_OT_open_canvas(_JIMENG_OT_open_redirect_url, bpy.types.Operator):
     bl_description = ""
     target = upload_bridge.OPEN_TARGET_CANVAS
 
+    def execute(self, context):
+        scene = context.scene
+        if getattr(scene, "jimeng_cli_canvas_enabled", False):
+            if getattr(bpy.app, "background", False) or getattr(context, "window", None) is None:
+                return bpy.ops.jimeng.upload_cli_canvas("EXEC_DEFAULT", segment_index=0)
+            return bpy.ops.jimeng.upload_cli_canvas("INVOKE_DEFAULT", segment_index=0)
+        return super().execute(context)
+
+
+class JIMENG_OT_refresh_cli_canvases(bpy.types.Operator):
+    bl_idname = "jimeng.refresh_cli_canvases"
+    bl_label = "刷新云端画布"
+    bl_description = "通过 dreamina-canvas CLI 拉取当前账号的云端画布列表"
+
+    def execute(self, context):
+        scene = context.scene
+        try:
+            items = canvas_cli.list_canvases(limit=50)
+        except Exception as exc:
+            msg = str(exc)
+            scene.jimeng_cli_canvas_status = msg
+            scene.jimeng_status = msg
+            self.report({"ERROR"}, msg)
+            return {"CANCELLED"}
+
+        set_cached_cli_canvases(items)
+        current_target = str(getattr(scene, "jimeng_cli_canvas_target", "") or "").strip()
+        if not current_target and items:
+            first_pid = items[0]["project_id"]
+            scene.jimeng_cli_canvas_target = first_pid
+            try:
+                scene.jimeng_cli_canvas_select = first_pid
+            except Exception:
+                pass
+            canvas_cli.save_cli_preferences(target=first_pid, cache=items)
+        else:
+            canvas_cli.save_cli_preferences(cache=items)
+            try:
+                pid = canvas_cli.extract_project_id(current_target) if current_target else ""
+                cached_ids = {str(it.get("project_id") or "").lower() for it in items}
+                scene.jimeng_cli_canvas_select = pid if (pid and pid.lower() in cached_ids) else "__MANUAL__"
+            except Exception:
+                pass
+
+        msg = "已加载 {0} 个云端画布".format(len(items)) if items else "当前账号暂无画布，可手动粘贴画布 ID/链接"
+        scene.jimeng_cli_canvas_status = msg
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class JIMENG_OT_open_cli_canvas_web(bpy.types.Operator):
+    bl_idname = "jimeng.open_cli_canvas_web"
+    bl_label = "在浏览器打开该画布"
+    bl_description = "在默认浏览器中打开当前选中的目标画布网页"
+
+    def execute(self, context):
+        scene = context.scene
+        try:
+            url = canvas_cli.canvas_web_url(getattr(scene, "jimeng_cli_canvas_target", ""))
+        except Exception as exc:
+            scene.jimeng_cli_canvas_status = str(exc)
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        if not webbrowser.open(url, new=2):
+            self.report({"ERROR"}, variant.text("error_open_browser"))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class JIMENG_OT_upload_cli_canvas(bpy.types.Operator):
+    bl_idname = "jimeng.upload_cli_canvas"
+    bl_label = "直传至指定画布"
+    bl_description = "通过 dreamina-canvas CLI 将视频直接上传至指定云端画布（本地即梦 AI 客户端打开该画布即可同步）"
+
+    segment_index: bpy.props.IntProperty(default=0, min=0)
+
+    _timer = None
+    _thread = None
+    _state = None
+
+    def _resolve_upload_job(self, scene):
+        target_raw = str(getattr(scene, "jimeng_cli_canvas_target", "") or "").strip()
+        project_id = canvas_cli.extract_project_id(target_raw)
+
+        if int(self.segment_index or 0) > 0:
+            video_path = _resolve_ready_segment_path(scene, int(self.segment_index))
+            title = os.path.splitext(os.path.basename(video_path))[0]
+        else:
+            mode = getattr(scene, "jimeng_uploader_mode", "VIEWPORT")
+            video_path = bpy.path.abspath(getattr(scene, "jimeng_video_path", "") or "")
+            if mode == "EXISTING":
+                if not state.selected_existing_video_is_ready(scene):
+                    raise canvas_cli.CanvasCliError("请先选择一个有效的本地视频文件。")
+            else:
+                if not (video_path and os.path.isfile(video_path) and state.link_is_current(scene)):
+                    raise canvas_cli.CanvasCliError("请先渲染视频后再上传至指定画布。")
+            title = os.path.splitext(os.path.basename(video_path))[0]
+
+        config = dcc_config.fallback_config()
+        max_size = dcc_config.video_protocol(config).get("file_size")
+        return {
+            "video_path": video_path,
+            "project_id": project_id,
+            "canvas_name": cli_canvas_display_name(project_id),
+            "title": title,
+            "max_file_size": max_size,
+        }
+
+    def _finish_upload(self, context, result, error_text, prev_task_state=None):
+        scene = context.scene
+        if error_text:
+            scene.jimeng_cli_canvas_status = "上传失败：{0}".format(error_text)
+            scene.jimeng_status = scene.jimeng_cli_canvas_status
+            if int(self.segment_index or 0) == 0:
+                if getattr(scene, "jimeng_redirect_url", "") and getattr(scene, "jimeng_link_ready", False):
+                    _set_task(scene, "SUCCESS", "", "")
+                elif prev_task_state and prev_task_state != "RUNNING":
+                    _set_task(scene, prev_task_state, "", "")
+                else:
+                    _set_task(scene, "IDLE", "", "")
+            self.report({"ERROR"}, error_text)
+            return {"CANCELLED"}
+
+        canvas_name = cli_canvas_display_name(result.get("project_id", ""))
+        node_id = result.get("node_id") or ""
+        seg_prefix = "第 {0} 段".format(self.segment_index) if int(self.segment_index or 0) > 0 else "视频"
+        node_suffix = "（节点 {0}）".format(node_id) if node_id else ""
+        msg = "{0}已直传至画布「{1}」{2}，本地即梦客户端打开即可同步".format(seg_prefix, canvas_name, node_suffix)
+        scene.jimeng_cli_canvas_status = msg
+        scene.jimeng_status = msg
+        if int(self.segment_index or 0) == 0:
+            if getattr(scene, "jimeng_redirect_url", "") and getattr(scene, "jimeng_link_ready", False):
+                state.mark_link_success(scene)
+            else:
+                _set_task(scene, "SUCCESS", msg, "")
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+    def execute(self, context):
+        scene = context.scene
+        prev_task_state = getattr(scene, "jimeng_task_state", "IDLE")
+        try:
+            job = self._resolve_upload_job(scene)
+        except Exception as exc:
+            return self._finish_upload(context, None, str(exc), prev_task_state=prev_task_state)
+
+        scene.jimeng_cli_canvas_status = "正在上传至画布「{0}」...".format(job["canvas_name"])
+        try:
+            result = canvas_cli.upload_video_to_canvas(
+                job["video_path"],
+                job["project_id"],
+                title=job["title"],
+                max_file_size=job["max_file_size"],
+            )
+            return self._finish_upload(context, result, "", prev_task_state=prev_task_state)
+        except Exception as exc:
+            return self._finish_upload(context, None, str(exc), prev_task_state=prev_task_state)
+
+    def invoke(self, context, _event):
+        if getattr(bpy.app, "background", False) or getattr(context, "window", None) is None:
+            return self.execute(context)
+
+        scene = context.scene
+        prev_task_state = getattr(scene, "jimeng_task_state", "IDLE")
+        try:
+            job = self._resolve_upload_job(scene)
+        except Exception as exc:
+            return self._finish_upload(context, None, str(exc), prev_task_state=prev_task_state)
+
+        self._state = {
+            "done": False,
+            "result": None,
+            "error": "",
+            "prev_task_state": prev_task_state,
+            "status": "正在上传至画布「{0}」...".format(job["canvas_name"]),
+        }
+        scene.jimeng_cli_canvas_status = self._state["status"]
+        scene.jimeng_status = self._state["status"]
+        _set_task(scene, "RUNNING", self._state["status"], "")
+
+        def _worker():
+            try:
+                def _on_status(text):
+                    self._state["status"] = "「{0}」{1}".format(job["canvas_name"], text)
+
+                res = canvas_cli.upload_video_to_canvas(
+                    job["video_path"],
+                    job["project_id"],
+                    title=job["title"],
+                    max_file_size=job["max_file_size"],
+                    status_callback=_on_status,
+                )
+                self._state["result"] = res
+            except Exception as exc:
+                self._state["error"] = str(exc)
+            finally:
+                self._state["done"] = True
+
+        self._thread = threading.Thread(target=_worker, daemon=True)
+        self._thread.start()
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(0.15, window=context.window)
+        wm.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+        scene = context.scene
+        st = self._state or {}
+        if st.get("status"):
+            scene.jimeng_cli_canvas_status = st["status"]
+            scene.jimeng_status = st["status"]
+        for area in getattr(context.screen, "areas", ()) or ():
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+        if not st.get("done"):
+            return {"PASS_THROUGH"}
+        if self._timer is not None:
+            try:
+                context.window_manager.event_timer_remove(self._timer)
+            except Exception:
+                pass
+            self._timer = None
+        return self._finish_upload(
+            context,
+            st.get("result"),
+            st.get("error") or "",
+            prev_task_state=st.get("prev_task_state"),
+        )
+
 
 class JIMENG_OT_preview_video(bpy.types.Operator):
     bl_idname = "jimeng.preview_video"
@@ -1381,8 +1631,12 @@ class JIMENG_OT_upload_split_segment(bpy.types.Operator):
 
     def execute(self, context):
         scene = context.scene
+        open_target = str(self.target or upload_bridge.OPEN_TARGET_GENERATE)
+        if open_target == upload_bridge.OPEN_TARGET_CANVAS and getattr(scene, "jimeng_cli_canvas_enabled", False):
+            if getattr(bpy.app, "background", False) or getattr(context, "window", None) is None:
+                return bpy.ops.jimeng.upload_cli_canvas("EXEC_DEFAULT", segment_index=int(self.segment_index))
+            return bpy.ops.jimeng.upload_cli_canvas("INVOKE_DEFAULT", segment_index=int(self.segment_index))
         try:
-            open_target = str(self.target or upload_bridge.OPEN_TARGET_GENERATE)
             if open_target not in upload_bridge.OPEN_TARGETS:
                 raise ValueError("Unsupported target: {0}".format(open_target))
             video_path = _resolve_ready_segment_path(scene, self.segment_index)
@@ -1640,6 +1894,9 @@ CLASSES = (
     JIMENG_OT_open_split_output_dir,
     JIMENG_OT_open_generate,
     JIMENG_OT_open_canvas,
+    JIMENG_OT_refresh_cli_canvases,
+    JIMENG_OT_open_cli_canvas_web,
+    JIMENG_OT_upload_cli_canvas,
     JIMENG_OT_preview_video,
     JIMENG_OT_copy_redirect_url,
 )

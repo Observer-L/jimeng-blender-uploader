@@ -135,6 +135,44 @@ def _button_hint_row(box, text):
     row.label(text=text, translate=False)
 
 
+def _cli_canvas_option_area(box, scene, label_factor, context=None, task_running=False):
+    box.separator()
+    opt_split = _form_split(box, label_factor, "画布选项", context=context)
+    opt_row = opt_split.row(align=True)
+    opt_row.enabled = not task_running
+    opt_row.prop(
+        scene,
+        "jimeng_cli_canvas_enabled",
+        text="指定画布直传（同步本地客户端）",
+        translate=False,
+    )
+
+    if not getattr(scene, "jimeng_cli_canvas_enabled", False):
+        return
+
+    cli_box = box.box()
+    cli_box.enabled = not task_running
+    sel_split = _form_split(cli_box, label_factor, "目标画布", context=context)
+    sel_row = sel_split.row(align=True)
+    sel_row.prop(scene, "jimeng_cli_canvas_select", text="")
+    sel_row.operator("jimeng.refresh_cli_canvases", text="", icon="FILE_REFRESH")
+    web_btn = sel_row.row(align=True)
+    web_btn.enabled = bool(str(getattr(scene, "jimeng_cli_canvas_target", "") or "").strip())
+    web_btn.operator("jimeng.open_cli_canvas_web", text="", icon="URL")
+
+    id_split = _form_split(cli_box, label_factor, "画布 ID/链接", context=context)
+    id_split.prop(scene, "jimeng_cli_canvas_target", text="")
+
+    status_text = str(getattr(scene, "jimeng_cli_canvas_status", "") or "").strip()
+    if status_text:
+        if any(tok in status_text for tok in ("上传失败", "失败", "无效", "未登录", "未检测到", "超时")):
+            _error_row(cli_box, status_text)
+        else:
+            _hint_row(cli_box, label_factor, status_text)
+    else:
+        _hint_row(cli_box, label_factor, "点「画布」将直传至该云端画布，本地即梦客户端打开即可同步")
+
+
 def _browser_destination_area(box, scene, label_factor, context=None):
     box.separator()
     split = box.split(factor=label_factor, align=True)
@@ -151,11 +189,16 @@ def _browser_destination_area(box, scene, label_factor, context=None):
         text=variant.text("generate"),
         translate=False,
     )
+    canvas_label = (
+        "直传画布"
+        if getattr(scene, "jimeng_cli_canvas_enabled", False)
+        else variant.text("canvas")
+    )
     action.prop_enum(
         scene,
         "jimeng_destination_actions",
         "CANVAS",
-        text=variant.text("canvas"),
+        text=canvas_label,
         translate=False,
     )
 
@@ -389,6 +432,7 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
                 _error_row(box, seg_err)
 
             fps_val = float(max(1, int(getattr(scene, "jimeng_dcc_fps", dcc_config.DEFAULT_FPS) or dcc_config.DEFAULT_FPS)))
+            _cli_canvas_option_area(box, scene, label_factor, context=context, task_running=task_running)
             seg_container = box.box()
             for idx, seg_s, seg_e in segments:
                 dur = (seg_e - seg_s + 1) / fps_val
@@ -466,6 +510,7 @@ class VIEW3D_PT_jimeng_uploader(bpy.types.Panel):
             _error_row(box, getattr(scene, "jimeng_error_message", ""))
 
         if mode == "EXISTING" or not getattr(scene, "jimeng_split_enabled", False):
+            _cli_canvas_option_area(box, scene, label_factor, context=context, task_running=task_running)
             _browser_destination_area(box, scene, label_factor, context=context)
 
 

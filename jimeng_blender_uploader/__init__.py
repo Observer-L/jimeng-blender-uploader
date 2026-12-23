@@ -5,7 +5,7 @@ from __future__ import annotations
 bl_info = {
     "name": '即梦 Seedance 2.5 预览渲染上传器',
     "author": "dreamina",
-    "version": (2, 0, 0),
+    "version": (2, 3, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > Jimeng",
     "description": "Render or choose a preview video and import it into Jimeng/Dreamina Web.",
@@ -18,12 +18,13 @@ import json
 import bpy
 from bpy.app.handlers import persistent
 
-from . import dcc_config, operators, panel, settings, state, upload_bridge, variant, viewport_render
+from . import canvas_cli, dcc_config, operators, panel, settings, state, upload_bridge, variant, viewport_render
 
 dcc_config = importlib.reload(dcc_config)
 variant = importlib.reload(variant)
 settings = importlib.reload(settings)
 upload_bridge = importlib.reload(upload_bridge)
+canvas_cli = importlib.reload(canvas_cli)
 viewport_render = importlib.reload(viewport_render)
 state = importlib.reload(state)
 operators = importlib.reload(operators)
@@ -31,6 +32,8 @@ panel = importlib.reload(panel)
 
 _FRAME_RANGE_UPDATING = False
 _SPLIT_RANGE_UPDATING = False
+_CLI_CANVAS_SYNCING = False
+_CLI_CANVAS_ENUM_ITEMS = []
 _EXPORT_SYNC_INTERVAL_SECONDS = 3.0
 _DESTINATION_ACTION_GENERATE = 1
 _DESTINATION_ACTION_CANVAS = 2
@@ -66,6 +69,7 @@ def _safe_update_dcc_protocol_properties(scene):
 def _initialize_after_file_load(_dummy):
     scene = getattr(bpy.context, "scene", None)
     _safe_initialize_scene(scene)
+    sync_cli_canvas_scene_defaults(scene)
     _safe_update_dcc_protocol_properties(scene)
 
 
@@ -241,6 +245,89 @@ def _split_chunk_update(scene, _context):
         pass
     finally:
         _SPLIT_RANGE_UPDATING = False
+
+
+def _cli_canvas_items(scene, _context):
+    global _CLI_CANVAS_ENUM_ITEMS
+    items = [("__MANUAL__", "手填画布 ID / 链接", "在下方输入框直接粘贴画布链接或 UUID")]
+    cached = operators.get_cached_cli_canvases()
+    for entry in cached:
+        pid = str(entry.get("project_id") or "").strip()
+        if not pid:
+            continue
+        name = str(entry.get("name") or pid[:8]).strip()
+        web_url = str(entry.get("web_url") or "")
+        items.append((pid, name, web_url))
+    _CLI_CANVAS_ENUM_ITEMS = items
+    return _CLI_CANVAS_ENUM_ITEMS
+
+
+def _cli_canvas_enabled_update(scene, _context):
+    if _CLI_CANVAS_SYNCING:
+        return
+    enabled = bool(getattr(scene, "jimeng_cli_canvas_enabled", False))
+    canvas_cli.save_cli_preferences(enabled=enabled)
+    if enabled and not operators.get_cached_cli_canvases():
+        scene.jimeng_cli_canvas_status = "点击右侧刷新按钮加载云端画布，或直接粘贴画布链接/ID"
+
+
+def _cli_canvas_select_update(scene, _context):
+    global _CLI_CANVAS_SYNCING
+    if _CLI_CANVAS_SYNCING:
+        return
+    selected = str(getattr(scene, "jimeng_cli_canvas_select", "") or "").strip()
+    if selected and selected != "__MANUAL__":
+        try:
+            _CLI_CANVAS_SYNCING = True
+            scene.jimeng_cli_canvas_target = selected
+        finally:
+            _CLI_CANVAS_SYNCING = False
+        canvas_cli.save_cli_preferences(target=selected)
+
+
+def _cli_canvas_target_update(scene, _context):
+    global _CLI_CANVAS_SYNCING
+    if _CLI_CANVAS_SYNCING:
+        return
+    raw = str(getattr(scene, "jimeng_cli_canvas_target", "") or "").strip()
+    canvas_cli.save_cli_preferences(target=raw)
+    try:
+        pid = canvas_cli.extract_project_id(raw) if raw else ""
+    except Exception:
+        pid = ""
+    cached_ids = {str(item.get("project_id") or "").lower() for item in operators.get_cached_cli_canvases()}
+    desired_enum = pid if (pid and pid.lower() in cached_ids) else "__MANUAL__"
+    if getattr(scene, "jimeng_cli_canvas_select", "__MANUAL__") != desired_enum:
+        try:
+            _CLI_CANVAS_SYNCING = True
+            scene.jimeng_cli_canvas_select = desired_enum
+        except Exception:
+            pass
+        finally:
+            _CLI_CANVAS_SYNCING = False
+
+
+def sync_cli_canvas_scene_defaults(scene):
+    global _CLI_CANVAS_SYNCING
+    if scene is None:
+        return
+    prefs = canvas_cli.load_cli_preferences()
+    operators.set_cached_cli_canvases(prefs.get("cache") or [])
+    try:
+        _CLI_CANVAS_SYNCING = True
+        scene.jimeng_cli_canvas_enabled = bool(prefs.get("enabled", False))
+        target = str(prefs.get("target") or "").strip()
+        scene.jimeng_cli_canvas_target = target
+        try:
+            pid = canvas_cli.extract_project_id(target) if target else ""
+        except Exception:
+            pid = ""
+        cached_ids = {str(item.get("project_id") or "").lower() for item in operators.get_cached_cli_canvases()}
+        scene.jimeng_cli_canvas_select = pid if (pid and pid.lower() in cached_ids) else "__MANUAL__"
+    except Exception:
+        pass
+    finally:
+        _CLI_CANVAS_SYNCING = False
 
 
 def _sync_export_parameters_timer():
@@ -643,6 +730,32 @@ def register():
         default=dcc_config.DEFAULT_DURATION * dcc_config.DEFAULT_FPS,
         options={"SKIP_SAVE"},
     )
+    bpy.types.Scene.jimeng_cli_canvas_enabled = bpy.props.BoolProperty(
+        name="指定画布直传",
+        description="开启后，点击「画布」将通过 dreamina-canvas CLI 直接上传至下方指定云端画布，本地即梦 AI 客户端打开该画布即可同步（无需浏览器）",
+        default=False,
+        options={"SKIP_SAVE"},
+        update=_cli_canvas_enabled_update,
+    )
+    bpy.types.Scene.jimeng_cli_canvas_select = bpy.props.EnumProperty(
+        name="目标画布",
+        description="从云端画布列表中选择目标画布",
+        items=_cli_canvas_items,
+        options={"SKIP_SAVE"},
+        update=_cli_canvas_select_update,
+    )
+    bpy.types.Scene.jimeng_cli_canvas_target = bpy.props.StringProperty(
+        name="画布 ID/链接",
+        description="粘贴即梦画布链接（https://jimeng.jianying.com/ai-tool/ai-canvas/...）或画布 UUID",
+        default="",
+        options={"SKIP_SAVE"},
+        update=_cli_canvas_target_update,
+    )
+    bpy.types.Scene.jimeng_cli_canvas_status = bpy.props.StringProperty(
+        name="CLI 画布状态",
+        default="",
+        options={"SKIP_SAVE"},
+    )
     bpy.types.Scene.jimeng_frame_limit_display = bpy.props.StringProperty(
         name="Frame Limit",
         get=_frame_limit_display_get,
@@ -654,6 +767,7 @@ def register():
         bpy.app.handlers.load_post.append(_initialize_after_file_load)
     scene = getattr(bpy.context, "scene", None)
     _safe_initialize_scene(scene)
+    sync_cli_canvas_scene_defaults(scene)
     _safe_update_dcc_protocol_properties(scene)
     _register_timer(
         _sync_export_parameters_timer,
@@ -713,6 +827,10 @@ def unregister():
         "jimeng_dcc_file_size_label",
         "jimeng_dcc_min_frame_num",
         "jimeng_dcc_max_frame_num",
+        "jimeng_cli_canvas_enabled",
+        "jimeng_cli_canvas_select",
+        "jimeng_cli_canvas_target",
+        "jimeng_cli_canvas_status",
         "jimeng_frame_limit_display",
     ):
         if hasattr(bpy.types.Scene, name):

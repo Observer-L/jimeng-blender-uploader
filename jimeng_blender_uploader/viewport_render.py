@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import array
 import datetime
 import os
 import shutil
 import struct
+import sys
+import wave
 from contextlib import contextmanager
 
 import bpy
@@ -403,33 +406,213 @@ def _strip_channel_muted(scene, strip):
         return False
 
 
-def scene_has_audible_vse_audio(scene):
-    """Return True when scene has at least one unmuted, audible SOUND strip in VSE."""
+def _strip_bounds(strip):
+    st_start = float(getattr(strip, "frame_final_start", getattr(strip, "frame_start", 0.0)))
+    if hasattr(strip, "frame_final_end"):
+        st_end = float(strip.frame_final_end)
+    else:
+        st_end = st_start + float(getattr(strip, "frame_final_duration", 0.0))
+    return st_start, st_end
+
+
+def _audible_vse_sound_strips(scene, frame_start=None, frame_end=None):
+    """Return unmuted, non-zero-volume VSE SOUND strips, optionally overlapping [frame_start .. frame_end]."""
     if scene is None:
-        return False
+        return []
+    if float(getattr(scene, "audio_volume", 1.0)) <= 0.0:
+        return []
+    check_range = frame_start is not None and frame_end is not None
+    if check_range:
+        seg_s = float(frame_start)
+        seg_e_excl = float(frame_end) + 1.0
+    result = []
     for strip in _vse_strips(scene):
         if getattr(strip, "type", "") != "SOUND":
             continue
         if getattr(strip, "mute", False) or _strip_channel_muted(scene, strip):
             continue
-        if getattr(strip, "volume", 1.0) <= 0.0:
+        if float(getattr(strip, "volume", 1.0)) <= 0.0:
             continue
-        return True
-    return False
+        if getattr(strip, "sound", None) is None:
+            continue
+        if check_range:
+            st_start, st_end = _strip_bounds(strip)
+            if st_end <= seg_s or st_start >= seg_e_excl:
+                continue
+        result.append(strip)
+    return result
 
 
-def _export_segment_audio_wav(scene, frames_dir):
-    """Mix down VSE audio for the current [scene.frame_start .. scene.frame_end] range to WAV."""
+def scene_has_audible_vse_audio(scene):
+    """Return True when scene has at least one unmuted, audible SOUND strip in VSE."""
+    return bool(_audible_vse_sound_strips(scene))
+
+
+def _wav_has_audible_signal(wav_path, min_peak=16, head_skip_frames=2048):
+    """Return True when a 16-bit PCM WAV contains non-trivial audio beyond the initial mixdown block."""
+    if not wav_path or not os.path.isfile(wav_path) or os.path.getsize(wav_path) <= 44:
+        return False
+    try:
+        with wave.open(wav_path, "rb") as stream:
+            sampwidth = stream.getsampwidth()
+            nchannels = max(1, int(stream.getnchannels()))
+            nframes = int(stream.getnframes())
+            if nframes <= 0:
+                return False
+            if sampwidth != 2:
+                return os.path.getsize(wav_path) > 44
+            raw = stream.readframes(nframes)
+    except Exception:
+        return False
+    samples = array.array("h")
+    usable = len(raw) - (len(raw) % 2)
+    if usable <= 0:
+        return False
+    samples.frombytes(raw[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    offset = head_skip_frames * nchannels if nframes > head_skip_frames + 512 else 0
+    tail = memoryview(samples)[offset:]
+    if not tail:
+        return False
+    peak = max(abs(min(tail)), abs(max(tail)))
+    return peak >= int(min_peak)
+
+
+def _resolve_sound_strip_source(strip, frames_dir, idx):
+    """Return a readable filesystem path for a VSE SOUND strip, unpacking packed audio if needed."""
+    sound = getattr(strip, "sound", None)
+    if sound is None:
+        return None
+    filepath = getattr(sound, "filepath", "") or ""
+    if filepath:
+        abs_path = bpy.path.abspath(filepath)
+        if abs_path and os.path.isfile(abs_path):
+            return abs_path
+    packed = getattr(sound, "packed_file", None)
+    data = getattr(packed, "data", None) if packed is not None else None
+    if data:
+        ext = os.path.splitext(filepath)[1] or ".bin"
+        temp_path = os.path.join(frames_dir, "_vse_packed_{0}{1}".format(int(idx), ext))
+        try:
+            with open(temp_path, "wb") as stream:
+                stream.write(data)
+            if os.path.isfile(temp_path) and os.path.getsize(temp_path) > 0:
+                return temp_path
+        except OSError:
+            return None
+    return None
+
+
+def _export_segment_audio_via_ffmpeg(scene, frames_dir, frame_start, frame_end, fps=None):
+    """Mix VSE SOUND strips directly with bundled ffmpeg when Blender sound.mixdown stalls into silence."""
+    strips = _audible_vse_sound_strips(scene, frame_start=frame_start, frame_end=frame_end)
+    if not strips:
+        return None
+    sources = []
+    for idx, strip in enumerate(strips):
+        src_path = _resolve_sound_strip_source(strip, frames_dir, idx)
+        if src_path:
+            sources.append((strip, src_path))
+    if not sources:
+        return None
+
+    render = getattr(scene, "render", None)
+    fps_base = float(getattr(render, "fps_base", 1.0) or 1.0)
+    scene_fps = float(fps) if fps else (float(getattr(render, "fps", 24) or 24) / fps_base)
+    if scene_fps <= 0.0:
+        scene_fps = 24.0
+
+    seg_s = float(frame_start)
+    seg_e_excl = float(frame_end) + 1.0
+    seg_dur = max(1.0 / scene_fps, (seg_e_excl - seg_s) / scene_fps)
+    scene_vol = float(getattr(scene, "audio_volume", 1.0))
+
+    arguments = ["-y"]
+    filter_parts = []
+    mix_labels = []
+    for idx, (strip, src_path) in enumerate(sources):
+        arguments.extend(["-i", src_path])
+        st_vis_start, st_vis_end = _strip_bounds(strip)
+        ov_start = max(seg_s, st_vis_start)
+        ov_end = min(seg_e_excl, st_vis_end)
+        raw_start = float(getattr(strip, "frame_start", st_vis_start))
+        src_start_sec = max(0.0, (ov_start - raw_start) / scene_fps)
+        clip_dur_sec = max(1.0 / scene_fps, (ov_end - ov_start) / scene_fps)
+        delay_ms = int(round(max(0.0, (ov_start - seg_s) / scene_fps) * 1000.0))
+        gain = max(0.0, float(getattr(strip, "volume", 1.0)) * scene_vol)
+
+        label = "s{0}".format(idx)
+        chain = (
+            "[{0}:a]atrim=start={1:.6f}:duration={2:.6f},asetpts=PTS-STARTPTS,"
+            "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "volume={3:.6f}"
+        ).format(idx, src_start_sec, clip_dur_sec, gain)
+        if delay_ms > 0:
+            chain += ",adelay={0}|{0}".format(delay_ms)
+        chain += "[{0}]".format(label)
+        filter_parts.append(chain)
+        mix_labels.append("[{0}]".format(label))
+
+    if len(mix_labels) == 1:
+        filter_parts.append(
+            "{0}apad=whole_dur={1:.6f},atrim=0:{1:.6f}[aout]".format(mix_labels[0], seg_dur)
+        )
+    else:
+        filter_parts.append(
+            "{0}amix=inputs={1}:duration=longest:normalize=0,"
+            "apad=whole_dur={2:.6f},atrim=0:{2:.6f}[aout]".format(
+                "".join(mix_labels), len(mix_labels), seg_dur
+            )
+        )
+
+    out_wav = os.path.join(frames_dir, "audio_ffmpeg.wav")
+    if os.path.exists(out_wav):
+        try:
+            os.unlink(out_wav)
+        except OSError:
+            pass
+    arguments.extend(
+        [
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[aout]",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            out_wav,
+        ]
+    )
+    try:
+        upload_bridge.run_ffmpeg(arguments, output_path=out_wav)
+    except Exception:
+        return None
+    if os.path.isfile(out_wav) and os.path.getsize(out_wav) > 44:
+        return out_wav
+    return None
+
+
+def _export_segment_audio_wav(scene, frames_dir, frame_start=None, frame_end=None, fps=None):
+    """Mix down VSE audio for [frame_start .. frame_end] to WAV, falling back to ffmpeg if silent."""
     if not getattr(scene, "jimeng_include_audio", True):
         return None
     if not scene_has_audible_vse_audio(scene):
         return None
+    start_i = int(scene.frame_start if frame_start is None else frame_start)
+    end_i = int(scene.frame_end if frame_end is None else frame_end)
+    overlapping = _audible_vse_sound_strips(scene, frame_start=start_i, frame_end=end_i)
+
     audio_path = os.path.join(frames_dir, "audio.wav")
     if os.path.exists(audio_path):
         try:
             os.unlink(audio_path)
         except OSError:
             pass
+    mixdown_ok = False
     prev_use_audio = getattr(scene, "use_audio", None)
     try:
         # Ensure VSE audio is unmuted during mixdown regardless of Blender 4.x/5.x inversion.
@@ -443,17 +626,23 @@ def _export_segment_audio_wav(scene, frames_dir):
             codec="PCM",
             format="S16",
         )
+        mixdown_ok = os.path.isfile(audio_path) and os.path.getsize(audio_path) > 44
     except Exception:
-        return None
+        mixdown_ok = False
     finally:
         if prev_use_audio is not None:
             try:
                 scene.use_audio = prev_use_audio
             except Exception:
                 pass
-    if not os.path.isfile(audio_path) or os.path.getsize(audio_path) <= 44:
-        return None
-    return audio_path
+
+    if mixdown_ok and (not overlapping or _wav_has_audible_signal(audio_path)):
+        return audio_path
+    if overlapping:
+        fallback_wav = _export_segment_audio_via_ffmpeg(scene, frames_dir, start_i, end_i, fps=fps)
+        if fallback_wav:
+            return fallback_wav
+    return audio_path if mixdown_ok else None
 
 
 def _image_sequence_to_mp4(frames_dir, output_path, fps, start_frame, audio_path=None, end_frame=None):
@@ -710,7 +899,13 @@ def render_preview_movie(scene, config=None, frame_range=None, output_path=None)
             _set_attr(shading, "light", "STUDIO")
             _set_attr(shading, "show_xray", False)
             bpy.ops.render.opengl(animation=True, view_context=False)
-        audio_path = _export_segment_audio_wav(scene, frames_dir)
+        audio_path = _export_segment_audio_wav(
+            scene,
+            frames_dir,
+            frame_start=frame_start,
+            frame_end=frame_end,
+            fps=fps,
+        )
     except Exception as exc:
         raise ViewportRenderError("Blender viewport render failed: {0}".format(exc))
     finally:
